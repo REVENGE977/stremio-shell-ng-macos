@@ -1,3 +1,5 @@
+import { setPlayerFallbackStyles } from '../utils/dom';
+
 let isTransparent = false;
 let isApplying = false;
 let pendingRaf = false;
@@ -57,6 +59,7 @@ export function enforceTransparency(force?: boolean): void {
         if (shouldBeTransparent) {
             if (!html || !body) return;
             isTransparent = true;
+            setPlayerFallbackStyles(true);
 
             const playerContainer = document.querySelector<HTMLElement>(
                 '[class*="player-container"], [class*="video-container-v9_vA"]'
@@ -84,6 +87,7 @@ export function enforceTransparency(force?: boolean): void {
             }
         } else if (isTransparent) {
             isTransparent = false;
+            setPlayerFallbackStyles(false);
             modifiedElements.forEach(el => clearElementTransparent(el));
             modifiedElements.clear();
 

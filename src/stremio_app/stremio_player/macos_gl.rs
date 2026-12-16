@@ -1,7 +1,10 @@
 use std::{
     ffi::{c_void, CStr, CString},
     os::raw::{c_char, c_int},
-    sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
+        Mutex,
+    },
 };
 
 use objc::{
@@ -9,7 +12,7 @@ use objc::{
     declare::ClassDecl,
     msg_send,
     runtime::{Class, Object, Sel, BOOL, NO, YES},
-    sel, sel_impl,
+    sel, sel_impl, Encode, Encoding,
 };
 use once_cell::sync::Lazy;
 
@@ -17,19 +20,69 @@ static MPV_HANDLE: AtomicPtr<libmpv2_sys::mpv_handle> = AtomicPtr::new(std::ptr:
 static MPV_RENDER_CTX: AtomicPtr<libmpv2_sys::mpv_render_context> =
     AtomicPtr::new(std::ptr::null_mut());
 static MPV_GL_LAYER: AtomicPtr<Object> = AtomicPtr::new(std::ptr::null_mut());
+static MPV_HOST_VIEW: AtomicPtr<Object> = AtomicPtr::new(std::ptr::null_mut());
+static MPV_NS_WINDOW: AtomicPtr<Object> = AtomicPtr::new(std::ptr::null_mut());
+static MPV_WINDOW_OBSERVER: AtomicPtr<Object> = AtomicPtr::new(std::ptr::null_mut());
 static MPV_CGL_PIX: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
 static MPV_CGL_CTX: AtomicPtr<libc::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 static IS_SOFTWARE_GL: AtomicBool = AtomicBool::new(false);
+static IS_WINDOW_FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static RENDER_UPDATE_QUEUED: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING_FRAME: AtomicBool = AtomicBool::new(false);
 static PENDING_FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+static FULLSCREEN_SYNC_SEQ: AtomicU64 = AtomicU64::new(0);
 static PLAYBACK_AWAKE_WANTED: AtomicBool = AtomicBool::new(false);
 static WEBUI_AWAKE_WANTED: AtomicBool = AtomicBool::new(false);
 static LAYER_VISIBLE_WANTED: AtomicBool = AtomicBool::new(false);
 static PLAYBACK_ACTIVITY_TOKEN: AtomicPtr<Object> = AtomicPtr::new(std::ptr::null_mut());
+static FULLSCREEN_CHANGE_CALLBACK: Lazy<Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>> =
+    Lazy::new(|| Mutex::new(None));
 
 const OCCLUSION_WATCHDOG_NS: i64 = 120_000_000;
+const FULLSCREEN_POST_SYNC_DELAY_NS: i64 = 150_000_000;
+const NS_WINDOW_STYLE_MASK_FULL_SCREEN: u64 = 1 << 14;
+const MPV_LAYER_Z_POSITION: f64 = -1.0;
+const WEBVIEW_LAYER_Z_POSITION: f64 = 1.0;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct NSPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct NSSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct NSRect {
+    origin: NSPoint,
+    size: NSSize,
+}
+
+unsafe impl Encode for NSPoint {
+    fn encode() -> Encoding {
+        unsafe { Encoding::from_str("{CGPoint=dd}") }
+    }
+}
+
+unsafe impl Encode for NSSize {
+    fn encode() -> Encoding {
+        unsafe { Encoding::from_str("{CGSize=dd}") }
+    }
+}
+
+unsafe impl Encode for NSRect {
+    fn encode() -> Encoding {
+        unsafe { Encoding::from_str("{CGRect={CGPoint=dd}{CGSize=dd}}") }
+    }
+}
 
 extern "C" {
     static _dispatch_main_q: libc::c_void;
@@ -349,6 +402,7 @@ unsafe extern "C" fn handle_main_thread_update(_ctx: *mut libc::c_void) {
     if should_draw {
         if !LAYER_VISIBLE_WANTED.swap(true, Ordering::AcqRel) {
             let _: () = msg_send![layer, setHidden: NO];
+            sync_window_hierarchy_on_main(false);
         }
         let seq = PENDING_FRAME_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         HAS_PENDING_FRAME.store(true, Ordering::Release);
@@ -525,47 +579,591 @@ fn register_layer_class() -> &'static Class {
     *LAYER_CLASS
 }
 
-/// Attaches a `CAOpenGLLayer`-backed `NSView` inside the window's `contentView`
+extern "C" fn mpv_host_view_hit_test(_this: &Object, _cmd: Sel, _point: NSPoint) -> *mut Object {
+    // Always click-through so WKWebView (player controls & mouse tracking) receives all pointer events.
+    std::ptr::null_mut()
+}
+
+extern "C" fn mpv_host_view_accepts_first_responder(_this: &Object, _cmd: Sel) -> BOOL {
+    NO
+}
+
+fn register_host_view_class() -> &'static Class {
+    static HOST_VIEW_CLASS: Lazy<&'static Class> = Lazy::new(|| unsafe {
+        let superclass = class!(NSView);
+        let mut decl = ClassDecl::new("StremioMpvHostView", superclass)
+            .expect("Failed to declare StremioMpvHostView");
+        decl.add_method(
+            sel!(hitTest:),
+            mpv_host_view_hit_test as extern "C" fn(&Object, Sel, NSPoint) -> *mut Object,
+        );
+        decl.add_method(
+            sel!(acceptsFirstResponder),
+            mpv_host_view_accepts_first_responder as extern "C" fn(&Object, Sel) -> BOOL,
+        );
+        decl.register()
+    });
+    *HOST_VIEW_CLASS
+}
+
+extern "C" fn sort_mpv_view_below(
+    view1: *mut Object,
+    view2: *mut Object,
+    context: *mut c_void,
+) -> isize {
+    let mpv_view = context as *mut Object;
+    if view1 == mpv_view && view2 != mpv_view {
+        -1 // NSOrderedAscending: keep mpv_view at the bottom of contentView.subviews
+    } else if view2 == mpv_view && view1 != mpv_view {
+        1 // NSOrderedDescending: keep WKWebView and other subviews above mpv_view
+    } else {
+        0 // NSOrderedSame
+    }
+}
+
+unsafe fn find_wk_webview_in_subtree(view: *mut Object, wk_class: &Class) -> *mut Object {
+    if view.is_null() {
+        return std::ptr::null_mut();
+    }
+    let is_wk: BOOL = msg_send![view, isKindOfClass: wk_class];
+    if is_wk == YES {
+        return view;
+    }
+    let subviews: *mut Object = msg_send![view, subviews];
+    if subviews.is_null() {
+        return std::ptr::null_mut();
+    }
+    let count: usize = msg_send![subviews, count];
+    for i in 0..count {
+        let child: *mut Object = msg_send![subviews, objectAtIndex: i];
+        let found = find_wk_webview_in_subtree(child, wk_class);
+        if !found.is_null() {
+            return found;
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// Returns `(webview_root, wk_webview)` where `webview_root` is the direct subview of
+/// `content_view` that either is or contains the `WKWebView`.
+unsafe fn find_webview_views(content_view: *mut Object) -> (*mut Object, *mut Object) {
+    if content_view.is_null() {
+        return (std::ptr::null_mut(), std::ptr::null_mut());
+    }
+    let Some(wk_class) = Class::get("WKWebView") else {
+        return (std::ptr::null_mut(), std::ptr::null_mut());
+    };
+    let subviews: *mut Object = msg_send![content_view, subviews];
+    if subviews.is_null() {
+        return (std::ptr::null_mut(), std::ptr::null_mut());
+    }
+    let count: usize = msg_send![subviews, count];
+    for i in 0..count {
+        let child: *mut Object = msg_send![subviews, objectAtIndex: i];
+        let found = find_wk_webview_in_subtree(child, wk_class);
+        if !found.is_null() {
+            return (child, found);
+        }
+    }
+    (std::ptr::null_mut(), std::ptr::null_mut())
+}
+
+unsafe fn rects_differ(a: NSRect, b: NSRect) -> bool {
+    (a.origin.x - b.origin.x).abs() > 0.5
+        || (a.origin.y - b.origin.y).abs() > 0.5
+        || (a.size.width - b.size.width).abs() > 0.5
+        || (a.size.height - b.size.height).abs() > 0.5
+}
+
+unsafe fn is_responder_inside_webview(responder: *mut Object, wk_webview: *mut Object) -> bool {
+    if responder.is_null() || wk_webview.is_null() {
+        return false;
+    }
+    if responder == wk_webview {
+        return true;
+    }
+    let is_view: BOOL = msg_send![responder, isKindOfClass: class!(NSView)];
+    if is_view == YES {
+        let is_descendant: BOOL = msg_send![responder, isDescendantOf: wk_webview];
+        return is_descendant == YES;
+    }
+    false
+}
+
+unsafe fn is_window_fullscreen_on_main(ns_window: *mut Object) -> bool {
+    if ns_window.is_null() {
+        return false;
+    }
+    let style_mask: u64 = msg_send![ns_window, styleMask];
+    (style_mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) != 0
+}
+
+/// Ensures the embedded `CAOpenGLLayer` host view remains strictly below `WKWebView`
+/// in both AppKit subview order and CoreAnimation `zPosition`, keeps geometry/scale in sync,
+/// and optionally forces `WKWebView` layout/redraw after fullscreen or display transitions.
+unsafe fn sync_window_hierarchy_on_main(force_webview_redraw: bool) {
+    let ns_window = MPV_NS_WINDOW.load(Ordering::Acquire);
+    let mpv_view = MPV_HOST_VIEW.load(Ordering::Acquire);
+    let gl_layer = MPV_GL_LAYER.load(Ordering::Acquire);
+    if ns_window.is_null() {
+        return;
+    }
+
+    let content_view: *mut Object = msg_send![ns_window, contentView];
+    if content_view.is_null() {
+        return;
+    }
+
+    let _: () = msg_send![class!(CATransaction), begin];
+    let _: () = msg_send![class!(CATransaction), setDisableActions: YES];
+
+    let _: () = msg_send![content_view, setWantsLayer: YES];
+    let content_bounds: NSRect = msg_send![content_view, bounds];
+    let (webview_root, wk_webview) = find_webview_views(content_view);
+
+    if !mpv_view.is_null() {
+        let superview: *mut Object = msg_send![mpv_view, superview];
+        if superview != content_view {
+            let nil_view: *mut Object = std::ptr::null_mut();
+            let _: () = msg_send![
+                content_view,
+                addSubview: mpv_view
+                positioned: -1isize
+                relativeTo: nil_view
+            ];
+        } else if !webview_root.is_null() {
+            let subviews: *mut Object = msg_send![content_view, subviews];
+            if !subviews.is_null() {
+                let count: usize = msg_send![subviews, count];
+                let mut mpv_idx: Option<usize> = None;
+                let mut web_idx: Option<usize> = None;
+                for i in 0..count {
+                    let sub: *mut Object = msg_send![subviews, objectAtIndex: i];
+                    if sub == mpv_view {
+                        mpv_idx = Some(i);
+                    } else if sub == webview_root {
+                        web_idx = Some(i);
+                    }
+                }
+                if let (Some(mi), Some(wi)) = (mpv_idx, web_idx) {
+                    if mi >= wi {
+                        let _: () = msg_send![
+                            content_view,
+                            sortSubviewsUsingFunction: sort_mpv_view_below as *const c_void
+                            context: mpv_view as *mut c_void
+                        ];
+                    }
+                }
+            }
+        }
+
+        let mpv_frame: NSRect = msg_send![mpv_view, frame];
+        if rects_differ(mpv_frame, content_bounds) {
+            let _: () = msg_send![mpv_view, setFrame: content_bounds];
+        }
+    }
+
+    if !gl_layer.is_null() {
+        let backing_scale: f64 = msg_send![ns_window, backingScaleFactor];
+        if backing_scale.is_finite() && backing_scale > 0.0 {
+            let _: () = msg_send![gl_layer, setContentsScale: backing_scale];
+        }
+        let _: () = msg_send![gl_layer, setZPosition: MPV_LAYER_Z_POSITION];
+        if force_webview_redraw && LAYER_VISIBLE_WANTED.load(Ordering::Acquire) {
+            let _: () = msg_send![gl_layer, setNeedsDisplay];
+        }
+    }
+
+    if !webview_root.is_null() {
+        let _: () = msg_send![webview_root, setWantsLayer: YES];
+        let root_layer: *mut Object = msg_send![webview_root, layer];
+        if !root_layer.is_null() {
+            let _: () = msg_send![root_layer, setZPosition: WEBVIEW_LAYER_Z_POSITION];
+        }
+        let is_hidden: BOOL = msg_send![webview_root, isHidden];
+        if is_hidden == YES {
+            let _: () = msg_send![webview_root, setHidden: NO];
+        }
+        let alpha: f64 = msg_send![webview_root, alphaValue];
+        if alpha < 0.99 {
+            let _: () = msg_send![webview_root, setAlphaValue: 1.0f64];
+        }
+        let uses_mask: BOOL = msg_send![webview_root, translatesAutoresizingMaskIntoConstraints];
+        if uses_mask == YES {
+            let root_frame: NSRect = msg_send![webview_root, frame];
+            if rects_differ(root_frame, content_bounds) {
+                let _: () = msg_send![webview_root, setFrame: content_bounds];
+            }
+        }
+        if force_webview_redraw {
+            let _: () = msg_send![webview_root, setNeedsLayout: YES];
+            let _: () = msg_send![webview_root, setNeedsDisplay: YES];
+            if !root_layer.is_null() {
+                let _: () = msg_send![root_layer, setNeedsDisplay];
+            }
+        }
+    }
+
+    if !wk_webview.is_null() {
+        let _: () = msg_send![wk_webview, setWantsLayer: YES];
+        let wk_layer: *mut Object = msg_send![wk_webview, layer];
+        if !wk_layer.is_null() {
+            let _: () = msg_send![wk_layer, setZPosition: WEBVIEW_LAYER_Z_POSITION];
+        }
+        let is_hidden: BOOL = msg_send![wk_webview, isHidden];
+        if is_hidden == YES {
+            let _: () = msg_send![wk_webview, setHidden: NO];
+        }
+        let alpha: f64 = msg_send![wk_webview, alphaValue];
+        if alpha < 0.99 {
+            let _: () = msg_send![wk_webview, setAlphaValue: 1.0f64];
+        }
+        if wk_webview != webview_root && !webview_root.is_null() {
+            let uses_mask: BOOL = msg_send![wk_webview, translatesAutoresizingMaskIntoConstraints];
+            if uses_mask == YES {
+                let root_bounds: NSRect = msg_send![webview_root, bounds];
+                let wk_frame: NSRect = msg_send![wk_webview, frame];
+                if rects_differ(wk_frame, root_bounds) {
+                    let _: () = msg_send![wk_webview, setFrame: root_bounds];
+                }
+            }
+        }
+        if force_webview_redraw {
+            let _: () = msg_send![wk_webview, setNeedsLayout: YES];
+            let _: () = msg_send![wk_webview, setNeedsDisplay: YES];
+            if !wk_layer.is_null() {
+                let _: () = msg_send![wk_layer, setNeedsDisplay];
+            }
+        }
+    }
+
+    let _: () = msg_send![class!(CATransaction), commit];
+}
+
+/// Keeps mouse-move tracking enabled on the window and ensures `WKWebView` regains
+/// `firstResponder` status so player controls and keyboard shortcuts (Space, arrows, etc.)
+/// continue working across macOS fullscreen transitions, Space switches, and menu-bar reveals.
+unsafe fn restore_webview_focus_on_main(force_key_window: bool) {
+    let ns_window = MPV_NS_WINDOW.load(Ordering::Acquire);
+    if ns_window.is_null() {
+        return;
+    }
+
+    let _: () = msg_send![ns_window, setAcceptsMouseMovedEvents: YES];
+
+    let ns_app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+    let app_active: BOOL = if !ns_app.is_null() {
+        msg_send![ns_app, isActive]
+    } else {
+        NO
+    };
+
+    if force_key_window && app_active == YES {
+        let is_key: BOOL = msg_send![ns_window, isKeyWindow];
+        if is_key == NO {
+            let nil_sender: *mut Object = std::ptr::null_mut();
+            let _: () = msg_send![ns_window, makeKeyAndOrderFront: nil_sender];
+        }
+    }
+
+    let is_key: BOOL = msg_send![ns_window, isKeyWindow];
+    if !force_key_window && (app_active == NO || is_key == NO) {
+        return;
+    }
+
+    let content_view: *mut Object = msg_send![ns_window, contentView];
+    let (_, wk_webview) = find_webview_views(content_view);
+    if wk_webview.is_null() {
+        return;
+    }
+
+    let first_responder: *mut Object = msg_send![ns_window, firstResponder];
+    if !is_responder_inside_webview(first_responder, wk_webview) {
+        let _: BOOL = msg_send![ns_window, makeFirstResponder: wk_webview];
+    }
+}
+
+unsafe extern "C" fn handle_delayed_fullscreen_sync(seq_ptr: *mut libc::c_void) {
+    let target_seq = seq_ptr as usize as u64;
+    if FULLSCREEN_SYNC_SEQ.load(Ordering::Acquire) != target_seq {
+        return;
+    }
+    sync_window_hierarchy_on_main(true);
+    restore_webview_focus_on_main(false);
+}
+
+fn notify_fullscreen_changed(is_fullscreen: bool) {
+    if let Ok(guard) = FULLSCREEN_CHANGE_CALLBACK.lock() {
+        if let Some(ref cb) = *guard {
+            cb(is_fullscreen);
+        }
+    }
+}
+
+extern "C" fn on_window_will_change_fullscreen(_this: &Object, _cmd: Sel, _notif: *mut Object) {
+    unsafe {
+        sync_window_hierarchy_on_main(false);
+    }
+}
+
+extern "C" fn on_window_did_change_fullscreen(_this: &Object, _cmd: Sel, _notif: *mut Object) {
+    unsafe {
+        let ns_window = MPV_NS_WINDOW.load(Ordering::Acquire);
+        let is_fs = is_window_fullscreen_on_main(ns_window);
+        IS_WINDOW_FULLSCREEN.store(is_fs, Ordering::Release);
+
+        sync_window_hierarchy_on_main(true);
+        restore_webview_focus_on_main(true);
+
+        let seq = FULLSCREEN_SYNC_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        let when = dispatch_time(0, FULLSCREEN_POST_SYNC_DELAY_NS);
+        dispatch_after_f(
+            when,
+            &_dispatch_main_q as *const libc::c_void,
+            seq as usize as *mut libc::c_void,
+            handle_delayed_fullscreen_sync,
+        );
+
+        notify_fullscreen_changed(is_fs);
+    }
+}
+
+extern "C" fn on_window_did_become_key_or_main(_this: &Object, _cmd: Sel, _notif: *mut Object) {
+    unsafe {
+        sync_window_hierarchy_on_main(false);
+        restore_webview_focus_on_main(false);
+    }
+}
+
+extern "C" fn on_window_did_change_screen_or_backing(
+    _this: &Object,
+    _cmd: Sel,
+    _notif: *mut Object,
+) {
+    unsafe {
+        sync_window_hierarchy_on_main(true);
+    }
+}
+
+fn register_window_observer_class() -> &'static Class {
+    static OBSERVER_CLASS: Lazy<&'static Class> = Lazy::new(|| unsafe {
+        let superclass = class!(NSObject);
+        let mut decl = ClassDecl::new("StremioWindowObserver", superclass)
+            .expect("Failed to declare StremioWindowObserver");
+        decl.add_method(
+            sel!(onWillChangeFullScreen:),
+            on_window_will_change_fullscreen as extern "C" fn(&Object, Sel, *mut Object),
+        );
+        decl.add_method(
+            sel!(onDidChangeFullScreen:),
+            on_window_did_change_fullscreen as extern "C" fn(&Object, Sel, *mut Object),
+        );
+        decl.add_method(
+            sel!(onDidBecomeKeyOrMain:),
+            on_window_did_become_key_or_main as extern "C" fn(&Object, Sel, *mut Object),
+        );
+        decl.add_method(
+            sel!(onDidChangeScreenOrBacking:),
+            on_window_did_change_screen_or_backing as extern "C" fn(&Object, Sel, *mut Object),
+        );
+        decl.register()
+    });
+    *OBSERVER_CLASS
+}
+
+unsafe fn add_window_notification(
+    center: *mut Object,
+    observer: *mut Object,
+    selector: Sel,
+    name: &str,
+    ns_window: *mut Object,
+) {
+    if let Ok(cstr) = CString::new(name) {
+        let ns_name: *mut Object = msg_send![class!(NSString), alloc];
+        let ns_name: *mut Object = msg_send![ns_name, initWithUTF8String: cstr.as_ptr()];
+        if !ns_name.is_null() {
+            let _: () = msg_send![
+                center,
+                addObserver: observer
+                selector: selector
+                name: ns_name
+                object: ns_window
+            ];
+            let _: () = msg_send![ns_name, release];
+        }
+    }
+}
+
+unsafe fn remove_existing_window_observer() {
+    FULLSCREEN_SYNC_SEQ.fetch_add(1, Ordering::AcqRel);
+    let observer = MPV_WINDOW_OBSERVER.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !observer.is_null() {
+        let center: *mut Object = msg_send![class!(NSNotificationCenter), defaultCenter];
+        if !center.is_null() {
+            let _: () = msg_send![center, removeObserver: observer];
+        }
+        let _: () = msg_send![observer, release];
+    }
+}
+
+unsafe fn install_window_observer(ns_window: *mut Object) {
+    remove_existing_window_observer();
+
+    let cls = register_window_observer_class();
+    let observer: *mut Object = msg_send![cls, alloc];
+    let observer: *mut Object = msg_send![observer, init];
+    if observer.is_null() {
+        return;
+    }
+
+    let center: *mut Object = msg_send![class!(NSNotificationCenter), defaultCenter];
+    if !center.is_null() {
+        add_window_notification(
+            center,
+            observer,
+            sel!(onWillChangeFullScreen:),
+            "NSWindowWillEnterFullScreenNotification",
+            ns_window,
+        );
+        add_window_notification(
+            center,
+            observer,
+            sel!(onDidChangeFullScreen:),
+            "NSWindowDidEnterFullScreenNotification",
+            ns_window,
+        );
+        add_window_notification(
+            center,
+            observer,
+            sel!(onWillChangeFullScreen:),
+            "NSWindowWillExitFullScreenNotification",
+            ns_window,
+        );
+        add_window_notification(
+            center,
+            observer,
+            sel!(onDidChangeFullScreen:),
+            "NSWindowDidExitFullScreenNotification",
+            ns_window,
+        );
+        add_window_notification(
+            center,
+            observer,
+            sel!(onDidBecomeKeyOrMain:),
+            "NSWindowDidBecomeKeyNotification",
+            ns_window,
+        );
+        add_window_notification(
+            center,
+            observer,
+            sel!(onDidBecomeKeyOrMain:),
+            "NSWindowDidBecomeMainNotification",
+            ns_window,
+        );
+        add_window_notification(
+            center,
+            observer,
+            sel!(onDidChangeScreenOrBacking:),
+            "NSWindowDidChangeScreenNotification",
+            ns_window,
+        );
+        add_window_notification(
+            center,
+            observer,
+            sel!(onDidChangeScreenOrBacking:),
+            "NSWindowDidChangeBackingPropertiesNotification",
+            ns_window,
+        );
+    }
+
+    MPV_WINDOW_OBSERVER.store(observer, Ordering::Release);
+}
+
+/// Registers a callback invoked on the main thread whenever macOS completes entering
+/// or exiting native fullscreen (including via the green traffic-light button or Ctrl+Cmd+F).
+pub fn set_fullscreen_change_callback<F>(cb: F)
+where
+    F: Fn(bool) + Send + Sync + 'static,
+{
+    if let Ok(mut guard) = FULLSCREEN_CHANGE_CALLBACK.lock() {
+        *guard = Some(Box::new(cb));
+    }
+}
+
+/// Returns whether the attached `NSWindow` currently has `NSWindowStyleMaskFullScreen`.
+/// Must be called on the macOS main thread.
+pub unsafe fn is_window_fullscreen() -> bool {
+    let is_fs = is_window_fullscreen_on_main(MPV_NS_WINDOW.load(Ordering::Acquire));
+    IS_WINDOW_FULLSCREEN.store(is_fs, Ordering::Release);
+    is_fs
+}
+
+/// Thread-safe cached fullscreen state updated from AppKit fullscreen transitions.
+pub fn is_window_fullscreen_cached() -> bool {
+    IS_WINDOW_FULLSCREEN.load(Ordering::Acquire)
+}
+
+/// Re-asserts view/layer stacking (`mpv_view` below `WKWebView`) and `WKWebView` input focus.
+/// Must be called on the macOS main thread.
+pub unsafe fn sync_window_after_fullscreen_or_focus(
+    force_webview_redraw: bool,
+    force_key_window: bool,
+) {
+    sync_window_hierarchy_on_main(force_webview_redraw);
+    restore_webview_focus_on_main(force_key_window);
+}
+
+/// Unregisters the `NSNotificationCenter` window observer and clears cached window pointers.
+/// Must be called on the macOS main thread during shutdown.
+pub unsafe fn detach_window_observer() {
+    remove_existing_window_observer();
+    if let Ok(mut guard) = FULLSCREEN_CHANGE_CALLBACK.lock() {
+        *guard = None;
+    }
+    IS_WINDOW_FULLSCREEN.store(false, Ordering::Release);
+    MPV_NS_WINDOW.store(std::ptr::null_mut(), Ordering::Release);
+    let host_view = MPV_HOST_VIEW.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !host_view.is_null() {
+        let _: () = msg_send![host_view, release];
+    }
+}
+
+/// Attaches a click-through `CAOpenGLLayer`-backed `NSView` inside the window's `contentView`
 /// directly below the `WKWebView`, returning the layer pointer as an opaque handle.
 pub unsafe fn attach_layer_to_window(ns_window_ptr: *mut libc::c_void, scale_factor: f64) -> i64 {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSPoint {
-        x: f64,
-        y: f64,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSSize {
-        width: f64,
-        height: f64,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSRect {
-        origin: NSPoint,
-        size: NSSize,
-    }
-
     let ns_window = ns_window_ptr as *mut Object;
     let content_view: *mut Object = msg_send![ns_window, contentView];
-    let _: () = msg_send![content_view, setWantsLayer: true];
+    let _: () = msg_send![content_view, setWantsLayer: YES];
     let bounds: NSRect = msg_send![content_view, bounds];
 
-    let mpv_view: *mut Object = msg_send![class!(NSView), alloc];
+    let host_cls = register_host_view_class();
+    let mpv_view: *mut Object = msg_send![host_cls, alloc];
     let mpv_view: *mut Object = msg_send![mpv_view, initWithFrame: bounds];
     let gl_layer = create_mpv_opengl_layer(scale_factor);
     let _: () = msg_send![mpv_view, setLayer: gl_layer];
-    let _: () = msg_send![mpv_view, setWantsLayer: true];
+    let _: () = msg_send![mpv_view, setWantsLayer: YES];
     // NSViewWidthSizable (2) | NSViewHeightSizable (16) = 18
     let _: () = msg_send![mpv_view, setAutoresizingMask: 18u64];
 
-    // Position mpv_view below WKWebView (NSWindowBelow = -1)
+    // Position mpv_view below WKWebView (NSWindowBelow = -1).
+    // Keep our alloc retain in MPV_HOST_VIEW until detach_window_observer() so the pointer
+    // remains valid even if contentView is ever replaced.
     let nil_view: *mut Object = std::ptr::null_mut();
     let _: () =
         msg_send![content_view, addSubview: mpv_view positioned: -1isize relativeTo: nil_view];
+
+    let prev_host = MPV_HOST_VIEW.swap(mpv_view, Ordering::AcqRel);
+    if !prev_host.is_null() {
+        let _: () = msg_send![prev_host, release];
+    }
+    MPV_NS_WINDOW.store(ns_window, Ordering::Release);
+    IS_WINDOW_FULLSCREEN.store(is_window_fullscreen_on_main(ns_window), Ordering::Release);
+
+    let _: () = msg_send![ns_window, setAcceptsMouseMovedEvents: YES];
+    install_window_observer(ns_window);
+    sync_window_hierarchy_on_main(false);
+    restore_webview_focus_on_main(false);
+
     let _: () = msg_send![gl_layer, setNeedsDisplay];
 
     println!(
@@ -584,6 +1182,7 @@ pub unsafe fn create_mpv_opengl_layer(scale_factor: f64) -> *mut Object {
     let _: () = msg_send![layer, setOpaque: YES];
     let _: () = msg_send![layer, setHidden: YES];
     let _: () = msg_send![layer, setContentsScale: scale_factor];
+    let _: () = msg_send![layer, setZPosition: MPV_LAYER_Z_POSITION];
     LAYER_VISIBLE_WANTED.store(false, Ordering::Release);
     MPV_GL_LAYER.store(layer, Ordering::Release);
     layer
@@ -595,6 +1194,7 @@ pub unsafe fn update_mpv_layer_scale(scale_factor: f64) {
         let _: () = msg_send![layer, setContentsScale: scale_factor];
         let _: () = msg_send![layer, setNeedsDisplay];
     }
+    sync_window_hierarchy_on_main(false);
 }
 
 pub fn attach_mpv_handle(mpv_handle: *mut libmpv2_sys::mpv_handle, layer_handle: i64) {
@@ -659,6 +1259,7 @@ unsafe extern "C" fn sync_layer_visibility_on_main(_ctx: *mut libc::c_void) {
     let hidden: BOOL = if visible { NO } else { YES };
     let _: () = msg_send![layer, setHidden: hidden];
     if visible {
+        sync_window_hierarchy_on_main(false);
         let _: () = msg_send![layer, setNeedsDisplay];
     }
 }
@@ -675,6 +1276,23 @@ pub fn set_layer_visible(visible: bool) {
             &_dispatch_main_q as *const libc::c_void,
             std::ptr::null_mut(),
             sync_layer_visibility_on_main,
+        );
+    }
+}
+
+unsafe extern "C" fn force_layer_redraw_on_main(_ctx: *mut libc::c_void) {
+    let layer = MPV_GL_LAYER.load(Ordering::Acquire);
+    if !layer.is_null() && LAYER_VISIBLE_WANTED.load(Ordering::Acquire) {
+        let _: () = msg_send![layer, setNeedsDisplay];
+    }
+}
+
+pub fn request_redraw() {
+    unsafe {
+        dispatch_async_f(
+            &_dispatch_main_q as *const libc::c_void,
+            std::ptr::null_mut(),
+            force_layer_redraw_on_main,
         );
     }
 }

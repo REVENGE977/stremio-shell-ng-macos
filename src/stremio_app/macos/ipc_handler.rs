@@ -1,4 +1,5 @@
 use std::{
+    fs,
     path::Path,
     process::Command,
     sync::{Arc, Mutex},
@@ -6,15 +7,17 @@ use std::{
     time::Duration,
 };
 
+use libmpv2::Mpv;
 use tao::event_loop::EventLoopProxy;
 
 use crate::stremio_app::{
     discord::DiscordRpc,
-    enhanced::{EnhancedAction, EnhancedManager},
+    enhanced::{shaders, EnhancedAction, EnhancedManager},
     ipc::{CacheDirectoryRequest, RPCRequest, RPCResponse},
     macos::app::UserEvent,
     open_media::OpenRequest,
     stremio_player::{
+        get_chapters, get_playback_stats, set_glsl_shaders,
         thumbnailer::{ThumbnailCmd, DEFAULT_THUMB_MAX_WIDTH},
         CmdVal, InMsg, InMsgArgs, InMsgFn,
     },
@@ -26,6 +29,7 @@ pub struct IpcContext {
     pub proxy: EventLoopProxy<UserEvent>,
     pub enhanced: Arc<Mutex<EnhancedManager>>,
     pub player_tx: flume::Sender<String>,
+    pub player_mpv: Option<Arc<Mpv>>,
     pub thumbnail_tx: flume::Sender<ThumbnailCmd>,
     pub active_stream_url: Arc<Mutex<Option<String>>>,
     pub open_sender: flume::Sender<OpenRequest>,
@@ -232,6 +236,259 @@ fn handle_enhanced_action(action: EnhancedAction, ctx: &IpcContext) {
             }
             push_enhanced_data(&mgr, &ctx.proxy);
         }
+        EnhancedAction::SetThumbnailPrecache { enabled } => {
+            let mut mgr = ctx.enhanced.lock().unwrap();
+            mgr.set_thumbnail_precache(enabled);
+            let _ = ctx.thumbnail_tx.send(ThumbnailCmd::SetPrecache(enabled));
+            push_enhanced_data(&mgr, &ctx.proxy);
+        }
+        EnhancedAction::SetThumbnailPreviewSize { size } => {
+            let mut mgr = ctx.enhanced.lock().unwrap();
+            mgr.set_thumbnail_preview_size(size);
+            let _ = ctx.thumbnail_tx.send(ThumbnailCmd::SetPreviewSize(size));
+            push_enhanced_data(&mgr, &ctx.proxy);
+        }
+        EnhancedAction::SetDiscordRpc { enabled } => {
+            let mut mgr = ctx.enhanced.lock().unwrap();
+            mgr.set_discord_rpc(enabled);
+            if !enabled {
+                if let Err(e) = ctx.discord_rpc.clear_activity() {
+                    eprintln!("Discord clear activity error: {e}");
+                }
+                if let Err(e) = ctx.discord_rpc.disconnect() {
+                    eprintln!("Discord disconnect error: {e}");
+                }
+                ctx.web_out_tx.send(RPCResponse::discord_status(false)).ok();
+            } else if let Err(e) = ctx.discord_rpc.connect() {
+                eprintln!("Discord connect error: {e}");
+            }
+            push_enhanced_data(&mgr, &ctx.proxy);
+        }
+        EnhancedAction::ExportSettings {
+            id,
+            plugin_settings,
+        } => {
+            let export_res = ctx
+                .enhanced
+                .lock()
+                .unwrap()
+                .build_export_json(plugin_settings.as_ref());
+            let proxy = ctx.proxy.clone();
+            thread::spawn(move || {
+                let payload = match export_res {
+                    Ok(json_str) => {
+                        let script = r#"POSIX path of (choose file name with prompt "Export Stremio Enhanced Settings" default name "stremio-enhanced-settings.json")"#;
+                        match Command::new("osascript").args(["-e", script]).output() {
+                            Ok(o) if o.status.success() => {
+                                let raw_path = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                if raw_path.is_empty() {
+                                    serde_json::json!({ "ok": false, "cancelled": true })
+                                } else {
+                                    match fs::write(&raw_path, json_str) {
+                                        Ok(()) => serde_json::json!({ "ok": true, "path": raw_path }),
+                                        Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+                                    }
+                                }
+                            }
+                            _ => serde_json::json!({ "ok": false, "cancelled": true }),
+                        }
+                    }
+                    Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                };
+                if let (Ok(id_json), Ok(payload_json)) =
+                    (serde_json::to_string(&id), serde_json::to_string(&payload))
+                {
+                    let js = format!(
+                        "window.__receiveExportSettingsResult && window.__receiveExportSettingsResult({id_json}, {payload_json});"
+                    );
+                    proxy.send_event(UserEvent::ExecuteScript(js)).ok();
+                }
+            });
+        }
+        EnhancedAction::ImportSettings { id } => {
+            let enhanced = ctx.enhanced.clone();
+            let proxy = ctx.proxy.clone();
+            let mpv_opt = ctx.player_mpv.clone();
+            let thumb_tx = ctx.thumbnail_tx.clone();
+            let active_url = ctx.active_stream_url.clone();
+            let discord = ctx.discord_rpc.clone();
+            let web_out = ctx.web_out_tx.clone();
+            thread::spawn(move || {
+                let script = r#"POSIX path of (choose file of type {"public.json", "json"} with prompt "Import Stremio Enhanced Settings")"#;
+                let payload = match Command::new("osascript").args(["-e", script]).output() {
+                    Ok(o) if o.status.success() => {
+                        let raw_path = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if raw_path.is_empty() {
+                            serde_json::json!({ "ok": false, "cancelled": true })
+                        } else {
+                            match fs::read_to_string(&raw_path) {
+                                Ok(raw_json) => {
+                                    let mut mgr = enhanced.lock().unwrap();
+                                    match mgr.import_settings_json(&raw_json) {
+                                        Ok(plugin_settings) => {
+                                            let css =
+                                                mgr.active_theme().map(|t| t.content.clone());
+                                            push_theme_css(css.as_deref(), &proxy);
+                                            push_enhanced_data(&mgr, &proxy);
+
+                                            let thumb_enabled = mgr.settings.thumbnail_preview;
+                                            let thumb_precache = mgr.settings.thumbnail_precache;
+                                            let thumb_size = mgr.settings.thumbnail_preview_size;
+                                            let discord_enabled = mgr.settings.discord_rpc;
+                                            let shader_paths = if mgr.settings.shader_preset != "off" {
+                                                shaders::resolve_preset_paths(
+                                                    &mgr.shaders_dir,
+                                                    &mgr.settings.shader_preset,
+                                                )
+                                            } else {
+                                                Vec::new()
+                                            };
+                                            drop(mgr);
+
+                                            if let Some(ref mpv) = mpv_opt {
+                                                set_glsl_shaders(mpv, &shader_paths);
+                                            }
+                                            let _ =
+                                                thumb_tx.send(ThumbnailCmd::SetPreviewSize(thumb_size));
+                                            let _ =
+                                                thumb_tx.send(ThumbnailCmd::SetPrecache(thumb_precache));
+                                            let _ =
+                                                thumb_tx.send(ThumbnailCmd::SetEnabled(thumb_enabled));
+                                            if thumb_enabled {
+                                                if let Some(url) = active_url.lock().unwrap().clone() {
+                                                    let _ = thumb_tx.send(ThumbnailCmd::SetSource(Some(url)));
+                                                }
+                                            }
+                                            if !discord_enabled {
+                                                let _ = discord.clear_activity();
+                                                let _ = discord.disconnect();
+                                                web_out.send(RPCResponse::discord_status(false)).ok();
+                                            } else {
+                                                let _ = discord.connect();
+                                            }
+
+                                            serde_json::json!({
+                                                "ok": true,
+                                                "pluginSettings": plugin_settings,
+                                            })
+                                        }
+                                        Err(e) => serde_json::json!({ "ok": false, "error": e }),
+                                    }
+                                }
+                                Err(e) => serde_json::json!({ "ok": false, "error": e.to_string() }),
+                            }
+                        }
+                    }
+                    _ => serde_json::json!({ "ok": false, "cancelled": true }),
+                };
+                if let (Ok(id_json), Ok(payload_json)) =
+                    (serde_json::to_string(&id), serde_json::to_string(&payload))
+                {
+                    let js = format!(
+                        "window.__receiveImportSettingsResult && window.__receiveImportSettingsResult({id_json}, {payload_json});"
+                    );
+                    proxy.send_event(UserEvent::ExecuteScript(js)).ok();
+                }
+            });
+        }
+        EnhancedAction::OpenShadersFolder => {
+            ctx.enhanced.lock().unwrap().open_shaders_folder();
+        }
+        EnhancedAction::SetShaderPreset { id, preset } => {
+            let shaders_dir = ctx.enhanced.lock().unwrap().shaders_dir.clone();
+            let preset_def = shaders::find_preset(&preset);
+            let is_off_or_installed = preset == "off"
+                || preset_def.is_some_and(|def| shaders::is_preset_installed(&shaders_dir, def));
+
+            if is_off_or_installed {
+                let paths = shaders::resolve_preset_paths(&shaders_dir, &preset);
+                if let Some(ref mpv) = ctx.player_mpv {
+                    set_glsl_shaders(mpv, &paths);
+                }
+                let mut mgr = ctx.enhanced.lock().unwrap();
+                mgr.set_shader_preset(&preset);
+
+                let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_string());
+                let preset_json =
+                    serde_json::to_string(&preset).unwrap_or_else(|_| "\"off\"".to_string());
+                let js = format!(
+                    "window.__receiveShaderPresetResult && window.__receiveShaderPresetResult({id_json}, true, {preset_json}, null);"
+                );
+                ctx.proxy.send_event(UserEvent::ExecuteScript(js)).ok();
+                push_enhanced_data(&mgr, &ctx.proxy);
+            } else {
+                let proxy = ctx.proxy.clone();
+                let mpv = ctx.player_mpv.clone();
+                let enhanced = ctx.enhanced.clone();
+                thread::spawn(move || {
+                    let result = shaders::ensure_preset_downloaded(&shaders_dir, &preset);
+                    let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_string());
+                    let preset_json =
+                        serde_json::to_string(&preset).unwrap_or_else(|_| "\"off\"".to_string());
+
+                    match result {
+                        Ok(paths) => {
+                            if let Some(ref mpv) = mpv {
+                                set_glsl_shaders(mpv, &paths);
+                            }
+                            let mut mgr = enhanced.lock().unwrap();
+                            mgr.set_shader_preset(&preset);
+                            let js = format!(
+                                "window.__receiveShaderPresetResult && window.__receiveShaderPresetResult({id_json}, true, {preset_json}, null);"
+                            );
+                            proxy.send_event(UserEvent::ExecuteScript(js)).ok();
+                            push_enhanced_data(&mgr, &proxy);
+                        }
+                        Err(err) => {
+                            eprintln!("[Shaders] Failed to apply preset {preset}: {err}");
+                            let err_json = serde_json::to_string(&err)
+                                .unwrap_or_else(|_| "\"Error\"".to_string());
+                            let js = format!(
+                                "window.__receiveShaderPresetResult && window.__receiveShaderPresetResult({id_json}, false, {preset_json}, {err_json});"
+                            );
+                            proxy.send_event(UserEvent::ExecuteScript(js)).ok();
+                        }
+                    }
+                });
+            }
+        }
+        EnhancedAction::GetPlaybackStats { id } => {
+            if let Some(ref mpv) = ctx.player_mpv {
+                let stats = get_playback_stats(mpv);
+                if let (Ok(id_json), Ok(stats_json)) =
+                    (serde_json::to_string(&id), serde_json::to_string(&stats))
+                {
+                    let js = format!(
+                        "window.__receivePlaybackStats && window.__receivePlaybackStats({id_json}, {stats_json});"
+                    );
+                    ctx.proxy.send_event(UserEvent::ExecuteScript(js)).ok();
+                }
+            }
+        }
+        EnhancedAction::GetChapters => {
+            let chapters = ctx
+                .player_mpv
+                .as_ref()
+                .map(|mpv| get_chapters(mpv))
+                .unwrap_or_default();
+            if let Ok(json) = serde_json::to_string(&chapters) {
+                let js = format!("window.__receiveChapters && window.__receiveChapters({json});");
+                ctx.proxy.send_event(UserEvent::ExecuteScript(js)).ok();
+            }
+        }
+        EnhancedAction::SetChapterMarkers { enabled } => {
+            let mut mgr = ctx.enhanced.lock().unwrap();
+            mgr.set_chapter_markers(enabled);
+            push_enhanced_data(&mgr, &ctx.proxy);
+        }
+        EnhancedAction::ToggleDevtools => {
+            ctx.proxy.send_event(UserEvent::ToggleDevtools).ok();
+        }
+        EnhancedAction::ReloadWebview { bypass_cache } => {
+            ctx.proxy
+                .send_event(UserEvent::ReloadWebview { bypass_cache })
+                .ok();
+        }
     }
 }
 
@@ -245,8 +502,11 @@ fn handle_rpc_request(msg: RPCRequest, ctx: &IpcContext) {
         }
         Some("app-ready") => {
             println!("[macOS Shell] Web UI reported app-ready.");
+            let is_fs =
+                crate::stremio_app::stremio_player::macos_gl::is_window_fullscreen_cached();
+            let visibility = if is_fs { 3 } else { 1 };
             ctx.web_out_tx
-                .send(RPCResponse::visibility_change(true, 1, false))
+                .send(RPCResponse::visibility_change(true, visibility, is_fs))
                 .ok();
             ctx.open_sender.send(OpenRequest::Ready).ok();
         }
@@ -332,6 +592,9 @@ fn handle_rpc_request(msg: RPCRequest, ctx: &IpcContext) {
             }
         }
         Some("discord-connect") => {
+            if !ctx.enhanced.lock().unwrap().settings.discord_rpc {
+                return;
+            }
             if let Err(e) = ctx.discord_rpc.connect() {
                 eprintln!("Discord connect error: {e}");
                 ctx.web_out_tx.send(RPCResponse::discord_status(false)).ok();
@@ -342,6 +605,9 @@ fn handle_rpc_request(msg: RPCRequest, ctx: &IpcContext) {
             ctx.web_out_tx.send(RPCResponse::discord_status(false)).ok();
         }
         Some("discord-set-activity") => {
+            if !ctx.enhanced.lock().unwrap().settings.discord_rpc {
+                return;
+            }
             if let Some(params) = msg.get_params() {
                 let state = params.get("state").and_then(|v| v.as_str()).unwrap_or("");
                 let details = params.get("details").and_then(|v| v.as_str()).unwrap_or("");

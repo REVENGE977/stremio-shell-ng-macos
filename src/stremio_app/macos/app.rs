@@ -21,12 +21,12 @@ use crate::stremio_app::{
         STA_ENDPOINT, WEB_ENDPOINT, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH,
     },
     discord::DiscordRpc,
-    enhanced::{EnhancedManager, ENHANCED_SCRIPT},
+    enhanced::{shaders, EnhancedManager, ENHANCED_SCRIPT},
     ipc::RPCResponse,
     macos::ipc_handler::{spawn_ipc_listener, IpcContext},
     open_media::{self, OpenRequest},
     stremio_player::{
-        macos_gl,
+        get_chapters, macos_gl, set_glsl_shaders,
         thumbnailer::{spawn_thumbnail_worker, ThumbnailCmd},
         Player,
     },
@@ -35,13 +35,18 @@ use crate::stremio_app::{
     PipeServer,
 };
 
+const PERF_SCRIPT: &str = include_str!("perf.js");
+
 pub enum UserEvent {
     ExecuteScript(String),
     DispatchWebMessage(String),
     Navigate(String),
     SetFullscreen(bool),
+    FullscreenStateChanged(bool),
     SetInterfaceScale(u64),
     FocusWindow,
+    ToggleDevtools,
+    ReloadWebview { bypass_cache: bool },
     PollServerEvents,
     RestartServer,
     StopServer,
@@ -174,6 +179,25 @@ fn build_init_script(
                     }}
                 }}, false);
 
+                document.addEventListener('keydown', function(e) {{
+                    const key = (e.key || '').toLowerCase();
+                    if ((e.key === 'F12' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) ||
+                        (e.metaKey && e.altKey && !e.ctrlKey && key === 'i')) {{
+                        e.preventDefault();
+                        e.stopPropagation();
+                        postToNative(JSON.stringify({{ action: 'toggleDevtools' }}));
+                        return;
+                    }}
+                    if ((e.metaKey || e.ctrlKey) && !e.altKey && key === 'r') {{
+                        e.preventDefault();
+                        e.stopPropagation();
+                        postToNative(JSON.stringify({{
+                            action: 'reloadWebview',
+                            bypassCache: Boolean(e.shiftKey)
+                        }}));
+                    }}
+                }}, true);
+
                 try {{
                     const applyInitialTheme = function() {{
                         var s = document.getElementById('activeTheme') || document.createElement('style');
@@ -189,6 +213,11 @@ fn build_init_script(
                 }} catch(e) {{}}
             }} catch(e) {{
                 console.error('[macOS Shell] Initialization script error:', e);
+            }}
+            try {{
+            {PERF_SCRIPT}
+            }} catch(e) {{
+                console.error('[macOS Perf] Script error:', e);
             }}
             try {{
             {ENHANCED_SCRIPT}
@@ -248,6 +277,9 @@ fn shutdown_app(
         let _ = settings.save();
     }
 
+    unsafe {
+        macos_gl::detach_window_observer();
+    }
     drop(player.take());
     server.stop();
 }
@@ -481,12 +513,45 @@ pub fn run_macos(
             .build(&window)?
     };
 
+    let proxy_for_fullscreen = proxy.clone();
+    macos_gl::set_fullscreen_change_callback(move |is_fullscreen| {
+        proxy_for_fullscreen
+            .send_event(UserEvent::FullscreenStateChanged(is_fullscreen))
+            .ok();
+    });
+
     // Attach CAOpenGLLayer-backed mpv view below WKWebView on the main thread before Player::init
     let mpv_layer_ptr =
         unsafe { macos_gl::attach_layer_to_window(window.ns_window(), window.scale_factor()) };
 
     let mut player = Player::default();
     player.init(mpv_layer_ptr);
+    let mpv_handle = player.mpv.clone();
+
+    let (
+        initial_thumb_enabled,
+        initial_thumb_precache,
+        initial_thumb_size,
+        initial_shader_paths,
+    ) = {
+        let mgr = enhanced.lock().unwrap();
+        let shader_paths = if mgr.settings.shader_preset != "off" {
+            shaders::resolve_preset_paths(&mgr.shaders_dir, &mgr.settings.shader_preset)
+        } else {
+            Vec::new()
+        };
+        (
+            mgr.settings.thumbnail_preview,
+            mgr.settings.thumbnail_precache,
+            mgr.settings.thumbnail_preview_size,
+            shader_paths,
+        )
+    };
+    if !initial_shader_paths.is_empty() {
+        if let Some(ref mpv) = mpv_handle {
+            set_glsl_shaders(mpv, &initial_shader_paths);
+        }
+    }
 
     let (player_tx, player_rx) = player
         .channel
@@ -504,14 +569,19 @@ pub fn run_macos(
         }
     });
 
-    let initial_thumb_enabled = enhanced.lock().unwrap().settings.thumbnail_preview;
-    let (thumbnail_tx, _thumbnail_handle) =
-        spawn_thumbnail_worker(thumb_script_tx, initial_thumb_enabled);
+    let (thumbnail_tx, _thumbnail_handle) = spawn_thumbnail_worker(
+        thumb_script_tx,
+        initial_thumb_enabled,
+        initial_thumb_precache,
+        initial_thumb_size,
+    );
     let active_stream_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let web_out_player = web_out_tx.clone();
     let thumbnail_tx_player = thumbnail_tx.clone();
     let active_stream_url_player = active_stream_url.clone();
+    let mpv_for_player = mpv_handle.clone();
+    let proxy_for_player = proxy.clone();
     thread::spawn(move || {
         while let Ok(msg) = player_rx.recv() {
             if msg.contains("mpv-event-video-ready") {
@@ -525,10 +595,26 @@ pub fn run_macos(
                     if is_ready {
                         let url = active_stream_url_player.lock().unwrap().clone();
                         let _ = thumbnail_tx_player.send(ThumbnailCmd::SetSource(url));
+                        if let Some(ref mpv) = mpv_for_player {
+                            let chapters = get_chapters(mpv);
+                            if let Ok(json) = serde_json::to_string(&chapters) {
+                                let script = format!(
+                                    "window.__receiveChapters && window.__receiveChapters({json});"
+                                );
+                                proxy_for_player
+                                    .send_event(UserEvent::ExecuteScript(script))
+                                    .ok();
+                            }
+                        }
                     }
                 }
             } else if msg.contains("mpv-event-ended") {
                 let _ = thumbnail_tx_player.send(ThumbnailCmd::SetSource(None));
+                proxy_for_player
+                    .send_event(UserEvent::ExecuteScript(
+                        "window.__receiveChapters && window.__receiveChapters([]);".to_string(),
+                    ))
+                    .ok();
             }
             web_out_player.send(msg).ok();
         }
@@ -538,9 +624,10 @@ pub fn run_macos(
     spawn_ipc_listener(
         ipc_in_rx,
         IpcContext {
-            proxy,
-            enhanced,
+            proxy: proxy.clone(),
+            enhanced: enhanced.clone(),
             player_tx,
+            player_mpv: mpv_handle,
             thumbnail_tx: thumbnail_tx.clone(),
             active_stream_url,
             open_sender: open_sender.clone(),
@@ -554,6 +641,7 @@ pub fn run_macos(
     let mut current_endpoint = initial_endpoint.unwrap_or_default();
     let mut player = Some(player);
     let mut shutdown_done = false;
+    let mut last_reported_fullscreen: Option<bool> = None;
 
     // Drain any server readiness event that arrived while WKWebView / MPV were initializing.
     for srv_event in server.events() {
@@ -609,17 +697,55 @@ pub fn run_macos(
                     navigate_webview(&webview, &mut current_endpoint, url);
                 }
                 UserEvent::SetFullscreen(fs) => {
-                    window.set_fullscreen(fs.then_some(Fullscreen::Borderless(None)));
-                    let visibility = if fs { 3 } else { 1 };
-                    web_out_tx
-                        .send(RPCResponse::visibility_change(true, visibility, fs))
-                        .ok();
+                    let currently_fs = unsafe { macos_gl::is_window_fullscreen() };
+                    if currently_fs != fs {
+                        window.set_fullscreen(fs.then_some(Fullscreen::Borderless(None)));
+                    } else {
+                        unsafe {
+                            macos_gl::sync_window_after_fullscreen_or_focus(true, true);
+                        }
+                    }
+                    if last_reported_fullscreen != Some(fs) {
+                        last_reported_fullscreen = Some(fs);
+                        let visibility = if fs { 3 } else { 1 };
+                        web_out_tx
+                            .send(RPCResponse::visibility_change(true, visibility, fs))
+                            .ok();
+                    }
+                }
+                UserEvent::FullscreenStateChanged(is_fs) => {
+                    if last_reported_fullscreen != Some(is_fs) {
+                        last_reported_fullscreen = Some(is_fs);
+                        let visibility = if is_fs { 3 } else { 1 };
+                        web_out_tx
+                            .send(RPCResponse::visibility_change(true, visibility, is_fs))
+                            .ok();
+                    }
+                    let _ = webview.evaluate_script(
+                        "if (typeof window.focus === 'function') { try { window.focus(); } catch(e) {} }",
+                    );
                 }
                 UserEvent::SetInterfaceScale(scale) => {
                     let _ = webview.zoom(scale as f64 / 100.0);
                 }
                 UserEvent::FocusWindow => {
                     window.set_focus();
+                    unsafe {
+                        macos_gl::sync_window_after_fullscreen_or_focus(false, true);
+                    }
+                }
+                UserEvent::ToggleDevtools => {
+                    if webview.is_devtools_open() {
+                        webview.close_devtools();
+                    } else {
+                        webview.open_devtools();
+                    }
+                }
+                UserEvent::ReloadWebview { bypass_cache } => {
+                    let _ = bypass_cache;
+                    enhanced.lock().unwrap().reload();
+                    open_sender.send(OpenRequest::Reset).ok();
+                    let _ = webview.evaluate_script("window.location.reload();");
                 }
                 UserEvent::PollServerEvents => {
                     for srv_event in server.events() {
@@ -679,6 +805,9 @@ pub fn run_macos(
                 },
                 WindowEvent::ScaleFactorChanged { scale_factor, .. } => unsafe {
                     macos_gl::update_mpv_layer_scale(scale_factor);
+                },
+                WindowEvent::Focused(true) => unsafe {
+                    macos_gl::sync_window_after_fullscreen_or_focus(false, false);
                 },
                 WindowEvent::CloseRequested => {
                     shutdown_app(

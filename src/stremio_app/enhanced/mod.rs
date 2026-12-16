@@ -1,10 +1,16 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
+use url::Url;
+
+pub mod shaders;
 
 pub const ENHANCED_SCRIPT: &str = include_str!("enhanced.js");
+pub const DEFAULT_THUMBNAIL_PREVIEW_SIZE: u32 = 240;
+const MIN_THUMBNAIL_PREVIEW_SIZE: u32 = 160;
+const MAX_THUMBNAIL_PREVIEW_SIZE: u32 = 360;
 
 /// Metadata parsed from plugin/theme file headers.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -60,6 +66,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_thumbnail_preview_size() -> u32 {
+    DEFAULT_THUMBNAIL_PREVIEW_SIZE
+}
+
+fn default_shader_preset() -> String {
+    "off".to_string()
+}
+
+pub fn clamp_thumbnail_preview_size(size: u32) -> u32 {
+    size.clamp(MIN_THUMBNAIL_PREVIEW_SIZE, MAX_THUMBNAIL_PREVIEW_SIZE)
+}
+
 /// Persistent settings stored in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,6 +92,19 @@ pub struct Settings {
     pub active_theme: Option<String>,
     #[serde(default = "default_true", alias = "thumbnail_preview")]
     pub thumbnail_preview: bool,
+    #[serde(default = "default_true", alias = "thumbnail_precache")]
+    pub thumbnail_precache: bool,
+    #[serde(
+        default = "default_thumbnail_preview_size",
+        alias = "thumbnail_preview_size"
+    )]
+    pub thumbnail_preview_size: u32,
+    #[serde(default = "default_true", alias = "discord_rpc")]
+    pub discord_rpc: bool,
+    #[serde(default = "default_shader_preset", alias = "shader_preset")]
+    pub shader_preset: String,
+    #[serde(default = "default_true", alias = "chapter_markers")]
+    pub chapter_markers: bool,
 }
 
 impl Default for Settings {
@@ -82,6 +113,11 @@ impl Default for Settings {
             enabled_plugins: HashMap::new(),
             active_theme: None,
             thumbnail_preview: true,
+            thumbnail_precache: true,
+            thumbnail_preview_size: DEFAULT_THUMBNAIL_PREVIEW_SIZE,
+            discord_rpc: true,
+            shader_preset: default_shader_preset(),
+            chapter_markers: true,
         }
     }
 }
@@ -163,6 +199,40 @@ pub enum EnhancedAction {
     SetThumbnailPreview {
         enabled: bool,
     },
+    SetThumbnailPrecache {
+        enabled: bool,
+    },
+    SetThumbnailPreviewSize {
+        size: u32,
+    },
+    SetDiscordRpc {
+        enabled: bool,
+    },
+    ExportSettings {
+        id: String,
+        #[serde(default)]
+        plugin_settings: Option<serde_json::Map<String, serde_json::Value>>,
+    },
+    ImportSettings {
+        id: String,
+    },
+    SetShaderPreset {
+        id: String,
+        preset: String,
+    },
+    OpenShadersFolder,
+    GetPlaybackStats {
+        id: String,
+    },
+    GetChapters,
+    SetChapterMarkers {
+        enabled: bool,
+    },
+    ToggleDevtools,
+    ReloadWebview {
+        #[serde(default)]
+        bypass_cache: bool,
+    },
 }
 
 /// Serialized plugin information for the web UI.
@@ -204,6 +274,12 @@ pub struct EnhancedUiData {
     pub client_version: String,
     pub skipped_client_version: Option<String>,
     pub thumbnail_preview: bool,
+    pub thumbnail_precache: bool,
+    pub thumbnail_preview_size: u32,
+    pub discord_rpc: bool,
+    pub shader_preset: String,
+    pub shader_presets: Vec<shaders::ShaderPresetUiData>,
+    pub chapter_markers: bool,
 }
 
 pub fn base_dir() -> PathBuf {
@@ -225,6 +301,7 @@ pub struct EnhancedManager {
     pub base_dir: PathBuf,
     pub plugins_dir: PathBuf,
     pub themes_dir: PathBuf,
+    pub shaders_dir: PathBuf,
     pub settings_path: PathBuf,
     pub settings: Settings,
     pub plugins: Vec<Plugin>,
@@ -243,6 +320,7 @@ impl EnhancedManager {
         let base_dir = base_dir();
         let plugins_dir = base_dir.join("plugins");
         let themes_dir = base_dir.join("themes");
+        let shaders_dir = base_dir.join("shaders");
         let settings_path = base_dir.join("settings.json");
 
         // Ensure directories exist
@@ -256,6 +334,9 @@ impl EnhancedManager {
         if let Err(e) = fs::create_dir_all(&themes_dir) {
             eprintln!("[Enhanced] Failed to create themes directory: {e}");
         }
+        if let Err(e) = fs::create_dir_all(&shaders_dir) {
+            eprintln!("[Enhanced] Failed to create shaders directory: {e}");
+        }
 
         let settings = Self::load_settings(&settings_path);
 
@@ -263,6 +344,7 @@ impl EnhancedManager {
             base_dir,
             plugins_dir,
             themes_dir,
+            shaders_dir,
             settings_path,
             settings,
             plugins: Vec::new(),
@@ -317,6 +399,123 @@ impl EnhancedManager {
         self.save_settings();
     }
 
+    /// Enable or disable background storyboard pre-caching for ThumbFast.
+    pub fn set_thumbnail_precache(&mut self, enabled: bool) {
+        self.settings.thumbnail_precache = enabled;
+        self.save_settings();
+    }
+
+    /// Set the ThumbFast preview card width (clamped to supported bounds).
+    pub fn set_thumbnail_preview_size(&mut self, size: u32) {
+        self.settings.thumbnail_preview_size = clamp_thumbnail_preview_size(size);
+        self.save_settings();
+    }
+
+    /// Enable or disable Discord Rich Presence integration.
+    pub fn set_discord_rpc(&mut self, enabled: bool) {
+        self.settings.discord_rpc = enabled;
+        self.save_settings();
+    }
+
+    /// Persist active GLSL shader preset ID.
+    pub fn set_shader_preset(&mut self, preset: &str) {
+        self.settings.shader_preset = preset.to_string();
+        self.save_settings();
+    }
+
+    /// Enable or disable chapter markers on the player seek bar.
+    pub fn set_chapter_markers(&mut self, enabled: bool) {
+        self.settings.chapter_markers = enabled;
+        self.save_settings();
+    }
+
+    /// Open the shaders directory in the default file manager.
+    pub fn open_shaders_folder(&self) {
+        open_folder(&self.shaders_dir);
+    }
+
+    /// Build a JSON backup string of `settings.json` plus optional `plugin_setting:*` localStorage entries.
+    pub fn build_export_json(
+        &self,
+        plugin_settings: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<String, String> {
+        let mut root = match serde_json::to_value(&self.settings).map_err(|e| e.to_string())? {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("Failed to serialize settings object".to_string()),
+        };
+
+        if let Some(ps) = plugin_settings {
+            let filtered: serde_json::Map<String, serde_json::Value> = ps
+                .iter()
+                .filter(|(k, _)| k.starts_with("plugin_setting:"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !filtered.is_empty() {
+                root.insert(
+                    "pluginSettings".to_string(),
+                    serde_json::Value::Object(filtered),
+                );
+            }
+        }
+
+        serde_json::to_string_pretty(&serde_json::Value::Object(root)).map_err(|e| e.to_string())
+    }
+
+    /// Parse, validate, and apply an imported settings JSON string, returning any extracted `plugin_setting:*` map.
+    pub fn import_settings_json(
+        &mut self,
+        raw_json: &str,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+        let val: serde_json::Value =
+            serde_json::from_str(raw_json).map_err(|e| format!("Invalid JSON: {e}"))?;
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "Settings file must contain a JSON object".to_string())?;
+
+        let plugin_settings = obj
+            .get("pluginSettings")
+            .and_then(|v| v.as_object())
+            .map(|ps| {
+                ps.iter()
+                    .filter(|(k, _)| k.starts_with("plugin_setting:"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<serde_json::Map<String, serde_json::Value>>()
+            })
+            .filter(|m| !m.is_empty());
+
+        let mut imported = serde_json::from_value::<Settings>(val)
+            .map_err(|e| format!("Invalid settings format: {e}"))?;
+        imported.thumbnail_preview_size =
+            clamp_thumbnail_preview_size(imported.thumbnail_preview_size);
+
+        if let Some(ref active) = imported.active_theme {
+            if let Some(matched) = self
+                .themes
+                .iter()
+                .find(|t| t.file_name.eq_ignore_ascii_case(active))
+            {
+                imported.active_theme = Some(matched.file_name.clone());
+            } else {
+                eprintln!(
+                    "[Enhanced] Imported active theme '{}' not found in themes directory, clearing selection",
+                    active
+                );
+                imported.active_theme = None;
+            }
+        }
+
+        for plugin in &self.plugins {
+            imported
+                .enabled_plugins
+                .entry(plugin.file_name.clone())
+                .or_insert(false);
+        }
+
+        self.settings = imported;
+        self.save_settings();
+        Ok(plugin_settings)
+    }
+
     /// Open the themes directory in the default file manager.
     pub fn open_themes_folder(&self) {
         open_folder(&self.themes_dir);
@@ -334,12 +533,13 @@ impl EnhancedManager {
         file_name: &str,
         content: &str,
     ) -> std::io::Result<()> {
+        let safe_name = sanitize_mod_file_name(mod_type, file_name)?;
         let dir = if mod_type.eq_ignore_ascii_case("theme") {
             &self.themes_dir
         } else {
             &self.plugins_dir
         };
-        let target = dir.join(file_name);
+        let target = dir.join(safe_name);
         fs::write(&target, content)?;
         println!("[Enhanced] Installed {mod_type} to {}", target.display());
         self.reload();
@@ -348,12 +548,13 @@ impl EnhancedManager {
 
     /// Deletes a plugin or theme file and reloads.
     pub fn delete_mod(&mut self, mod_type: &str, file_name: &str) -> std::io::Result<()> {
+        let safe_name = sanitize_mod_file_name(mod_type, file_name)?;
         let dir = if mod_type.eq_ignore_ascii_case("theme") {
             &self.themes_dir
         } else {
             &self.plugins_dir
         };
-        let target = dir.join(file_name);
+        let target = dir.join(safe_name);
         if target.exists() {
             fs::remove_file(&target)?;
             println!("[Enhanced] Deleted {mod_type} file {}", target.display());
@@ -501,6 +702,12 @@ impl EnhancedManager {
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             skipped_client_version,
             thumbnail_preview: self.settings.thumbnail_preview,
+            thumbnail_precache: self.settings.thumbnail_precache,
+            thumbnail_preview_size: clamp_thumbnail_preview_size(self.settings.thumbnail_preview_size),
+            discord_rpc: self.settings.discord_rpc,
+            shader_preset: self.settings.shader_preset.clone(),
+            shader_presets: shaders::ui_presets(&self.shaders_dir),
+            chapter_markers: self.settings.chapter_markers,
         }
     }
 
@@ -687,6 +894,47 @@ impl EnhancedManager {
     }
 }
 
+/// Validates that a plugin or theme filename is a single safe path component with the expected extension.
+pub fn sanitize_mod_file_name<'a>(mod_type: &str, file_name: &'a str) -> std::io::Result<&'a str> {
+    if file_name.is_empty() || file_name.contains(['/', '\\', '\0']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid mod file name",
+        ));
+    }
+    let mut components = Path::new(file_name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Mod file name must be a single path segment",
+            ));
+        }
+    }
+    let expected_ext = if mod_type.eq_ignore_ascii_case("theme") {
+        "css"
+    } else if mod_type.eq_ignore_ascii_case("plugin") {
+        "js"
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Unsupported mod type",
+        ));
+    };
+    if !Path::new(file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(expected_ext))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Mod file name must end with .{expected_ext}"),
+        ));
+    }
+    Ok(file_name)
+}
+
 /// Opens a directory in the user's default file manager.
 pub fn open_folder(path: &Path) {
     if !path.exists() {
@@ -711,8 +959,13 @@ static HTTP_CLIENT: once_cell::sync::Lazy<reqwest::blocking::Client> =
 
 /// Helper to fetch URL content synchronously bypassing CORS via reqwest.
 pub fn http_get(url: &str) -> Result<(u16, String), String> {
+    let parsed = Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return Err("Only HTTP(S) URLs with a valid host are allowed".to_string());
+    }
+
     let res = HTTP_CLIENT
-        .get(url)
+        .get(parsed)
         .header(reqwest::header::USER_AGENT, "StremioShell/5.0")
         .send()
         .map_err(|e| e.to_string())?;
@@ -871,5 +1124,143 @@ mod tests {
         let s4: Settings = serde_json::from_str(json4).unwrap();
         assert!(s4.enabled_plugins.is_empty());
         assert_eq!(s4.active_theme, None);
+    }
+
+    #[test]
+    fn test_export_and_import_settings_round_trip() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("stremio_enhanced_test_{unique}"));
+        let plugins_dir = temp_root.join("plugins");
+        let themes_dir = temp_root.join("themes");
+        let shaders_dir = temp_root.join("shaders");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::create_dir_all(&themes_dir).unwrap();
+        fs::create_dir_all(&shaders_dir).unwrap();
+
+        let mut mgr = EnhancedManager {
+            base_dir: temp_root.clone(),
+            plugins_dir,
+            themes_dir,
+            shaders_dir,
+            settings_path: temp_root.join("settings.json"),
+            settings: Settings {
+                enabled_plugins: HashMap::from([("alpha.plugin.js".to_string(), true)]),
+                active_theme: Some("amoled.theme.css".to_string()),
+                thumbnail_preview: false,
+                thumbnail_precache: false,
+                thumbnail_preview_size: 320,
+                discord_rpc: false,
+                shader_preset: "off".to_string(),
+                chapter_markers: true,
+            },
+            plugins: vec![
+                Plugin {
+                    file_name: "alpha.plugin.js".to_string(),
+                    metadata: Metadata {
+                        name: "Alpha".to_string(),
+                        description: String::new(),
+                        update_url: String::new(),
+                        version: "1.0.0".to_string(),
+                        author: "Test".to_string(),
+                    },
+                    content: String::new(),
+                },
+                Plugin {
+                    file_name: "beta.plugin.js".to_string(),
+                    metadata: Metadata {
+                        name: "Beta".to_string(),
+                        description: String::new(),
+                        update_url: String::new(),
+                        version: "1.0.0".to_string(),
+                        author: "Test".to_string(),
+                    },
+                    content: String::new(),
+                },
+            ],
+            themes: vec![Theme {
+                file_name: "amoled.theme.css".to_string(),
+                metadata: Metadata {
+                    name: "AMOLED".to_string(),
+                    description: String::new(),
+                    update_url: String::new(),
+                    version: "1.0.0".to_string(),
+                    author: "Test".to_string(),
+                },
+                content: String::new(),
+            }],
+        };
+
+        let mut ps = serde_json::Map::new();
+        ps.insert(
+            "plugin_setting:alpha:token".to_string(),
+            serde_json::json!("abc123"),
+        );
+        ps.insert("unrelated_key".to_string(), serde_json::json!("ignored"));
+
+        let exported = mgr.build_export_json(Some(&ps)).unwrap();
+        assert!(exported.contains("plugin_setting:alpha:token"));
+        assert!(!exported.contains("unrelated_key"));
+
+        mgr.settings = Settings::default();
+        let imported_ps = mgr.import_settings_json(&exported).unwrap().unwrap();
+        assert_eq!(
+            imported_ps.get("plugin_setting:alpha:token"),
+            Some(&serde_json::json!("abc123"))
+        );
+        assert!(!imported_ps.contains_key("unrelated_key"));
+        assert!(!mgr.settings.thumbnail_preview);
+        assert!(!mgr.settings.thumbnail_precache);
+        assert_eq!(mgr.settings.thumbnail_preview_size, 320);
+        assert!(!mgr.settings.discord_rpc);
+        assert_eq!(mgr.settings.active_theme.as_deref(), Some("amoled.theme.css"));
+        assert_eq!(mgr.settings.enabled_plugins.get("alpha.plugin.js"), Some(&true));
+        assert_eq!(mgr.settings.enabled_plugins.get("beta.plugin.js"), Some(&false));
+
+        let raw_json = r#"{"enabledPlugins":{},"activeTheme":"Missing.theme.css","thumbnailPreview":true,"thumbnailPreviewSize":999,"discordRpc":true}"#;
+        let imported_none = mgr.import_settings_json(raw_json).unwrap();
+        assert!(imported_none.is_none());
+        assert_eq!(mgr.settings.thumbnail_preview_size, MAX_THUMBNAIL_PREVIEW_SIZE);
+        assert_eq!(mgr.settings.active_theme, None);
+
+        assert!(mgr.import_settings_json("[1,2,3]").is_err());
+        assert!(mgr.import_settings_json("{not json").is_err());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_sanitize_mod_file_name() {
+        assert_eq!(
+            sanitize_mod_file_name("plugin", "example.plugin.js").unwrap(),
+            "example.plugin.js"
+        );
+        assert_eq!(
+            sanitize_mod_file_name("theme", "amoled.theme.css").unwrap(),
+            "amoled.theme.css"
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../evil.js",
+            r"..\evil.js",
+            "sub/evil.js",
+            "evil.exe",
+            "plugin.css",
+        ] {
+            assert!(sanitize_mod_file_name("plugin", bad).is_err(), "{}", bad);
+        }
+        assert!(sanitize_mod_file_name("theme", "script.js").is_err());
+        assert!(sanitize_mod_file_name("other", "script.js").is_err());
+    }
+
+    #[test]
+    fn test_http_get_rejects_non_http_schemes() {
+        assert!(http_get("file:///etc/hosts").is_err());
+        assert!(http_get("javascript:alert(1)").is_err());
+        assert!(http_get("not-a-url").is_err());
     }
 }

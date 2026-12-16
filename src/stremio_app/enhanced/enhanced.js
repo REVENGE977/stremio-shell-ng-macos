@@ -90,6 +90,8 @@
     fn.__isEnhancedWrapper = true;
     return fn;
   }
+  var sharedGetStateWrapper = createGetStateWrapper();
+  var sharedDispatchWrapper = createDispatchWrapper();
   function setupPermanentCore() {
     try {
       if (originalServices && originalServices.core) {
@@ -104,16 +106,16 @@
           if (!originalServices.core) originalServices.core = {};
           if (!originalServices.core.transport) originalServices.core.transport = {};
           if (!originalServices.core.getState || isOurWrapper(originalServices.core.getState)) {
-            originalServices.core.getState = createGetStateWrapper();
+            originalServices.core.getState = sharedGetStateWrapper;
           }
           if (!originalServices.core.dispatch || isOurWrapper(originalServices.core.dispatch)) {
-            originalServices.core.dispatch = createDispatchWrapper();
+            originalServices.core.dispatch = sharedDispatchWrapper;
           }
           if (!originalServices.core.transport.getState || isOurWrapper(originalServices.core.transport.getState)) {
-            originalServices.core.transport.getState = createGetStateWrapper();
+            originalServices.core.transport.getState = sharedGetStateWrapper;
           }
           if (!originalServices.core.transport.dispatch || isOurWrapper(originalServices.core.transport.dispatch)) {
-            originalServices.core.transport.dispatch = createDispatchWrapper();
+            originalServices.core.transport.dispatch = sharedDispatchWrapper;
           }
           return originalServices;
         },
@@ -131,16 +133,16 @@
           if (!originalCore) originalCore = {};
           if (!originalCore.transport) originalCore.transport = {};
           if (!originalCore.getState || isOurWrapper(originalCore.getState)) {
-            originalCore.getState = createGetStateWrapper();
+            originalCore.getState = sharedGetStateWrapper;
           }
           if (!originalCore.dispatch || isOurWrapper(originalCore.dispatch)) {
-            originalCore.dispatch = createDispatchWrapper();
+            originalCore.dispatch = sharedDispatchWrapper;
           }
           if (!originalCore.transport.getState || isOurWrapper(originalCore.transport.getState)) {
-            originalCore.transport.getState = createGetStateWrapper();
+            originalCore.transport.getState = sharedGetStateWrapper;
           }
           if (!originalCore.transport.dispatch || isOurWrapper(originalCore.transport.dispatch)) {
-            originalCore.transport.dispatch = createDispatchWrapper();
+            originalCore.transport.dispatch = sharedDispatchWrapper;
           }
           return originalCore;
         },
@@ -151,14 +153,16 @@
         configurable: true,
         enumerable: true
       });
+      let captureAttempts = 0;
       const captureInterval = setInterval(() => {
+        captureAttempts++;
         if (window.services && window.services.core) {
           captureCore(window.services.core);
         }
         if (window.core) {
           captureCore(window.core);
         }
-        if (PermanentCore.getState && PermanentCore.dispatch) {
+        if (PermanentCore.getState && PermanentCore.dispatch || captureAttempts >= 40) {
           clearInterval(captureInterval);
         }
       }, 500);
@@ -177,19 +181,19 @@
     return new Promise((resolve, reject) => {
       const elm = document.querySelector(selector);
       if (elm) return resolve(elm);
-      const observer2 = new MutationObserver(() => {
+      const observer3 = new MutationObserver(() => {
         const found = document.querySelector(selector);
         if (found) {
-          observer2.disconnect();
+          observer3.disconnect();
           resolve(found);
         }
       });
-      observer2.observe(document.body || document.documentElement, {
+      observer3.observe(document.body || document.documentElement, {
         childList: true,
         subtree: true
       });
       setTimeout(() => {
-        observer2.disconnect();
+        observer3.disconnect();
         reject(new Error("Timeout waiting for: " + selector));
       }, timeout);
     });
@@ -210,30 +214,50 @@
       console.warn("[Enhanced] Failed to post enhanced IPC message:", e);
     }
   }
+  var PLAYER_FALLBACK_STYLE_ID = "stremio-enhanced-player-styles";
+  function mountScopedStyle(id, css, active) {
+    const existing = document.getElementById(id);
+    if (!active) {
+      if (existing) existing.remove();
+      return;
+    }
+    if (existing) return;
+    const style = document.createElement("style");
+    style.id = id;
+    style.textContent = css;
+    const target = document.head || document.documentElement || document.body;
+    if (target) {
+      target.appendChild(style);
+    } else {
+      document.addEventListener("DOMContentLoaded", () => {
+        if (!document.getElementById(id)) {
+          (document.head || document.documentElement || document.body)?.appendChild(style);
+        }
+      }, { once: true });
+    }
+  }
+  function setPlayerFallbackStyles(active) {
+    mountScopedStyle(
+      PLAYER_FALLBACK_STYLE_ID,
+      `
+        html.stremio-player-active,
+        html.stremio-player-active body,
+        html.stremio-player-active #app,
+        html.stremio-player-active [class*="player-container"],
+        html.stremio-player-active [class*="video-container"],
+        html.stremio-player-active [class*="video-layer"] {
+            background: transparent !important;
+            background-color: transparent !important;
+        }
+        `,
+      active
+    );
+  }
   function injectFallbackStyles() {
     if (document.getElementById("stremio-enhanced-injected-styles")) return;
     const style = document.createElement("style");
     style.id = "stremio-enhanced-injected-styles";
     style.textContent = `
-        /* Native Player Transparency Bridge */
-        html:has([class*="player-container"]):not(#__shell_guard_root):not(#__shell_guard_body),
-        html:has([class*="video-container-v9_vA"]):not(#__shell_guard_root):not(#__shell_guard_body),
-        body:has([class*="player-container"]):not(#__shell_guard_root):not(#__shell_guard_body),
-        body:has([class*="video-container-v9_vA"]):not(#__shell_guard_root):not(#__shell_guard_body),
-        html:has([class*="player-container"]) body,
-        html:has([class*="video-container-v9_vA"]) body,
-        html:has([class*="player-container"]) #app,
-        html:has([class*="video-container-v9_vA"]) #app,
-        html:has([class*="player-container"]) [class*="routes-container"],
-        html:has([class*="player-container"]) [class*="route-container"],
-        [class*="player-container"],
-        [class*="player-container"] [class*="video-container"],
-        [class*="video-container-v9_vA"],
-        [class*="video-layer"] {
-            background: transparent !important;
-            background-color: transparent !important;
-        }
-
         .theme-apply-btn, .plugin-toggle, #toggleallpluginsBtn, #openthemesfolderBtn, #openpluginsfolderBtn, #openserverfolderBtn, #checkserverupdatesBtn, .modActionBtn, .marketplace-repo-btn {
             transition: all 0.2s ease-in-out;
         }
@@ -317,19 +341,34 @@
         return String(arg);
       }).join(" ");
     }
+    const WATCHED_LOG_TAGS = ["[TheIntroDB]", "[Enhanced]", "[Plugin]", "Episode ID:", "[Aptabase]"];
+    function hasWatchedTag(args) {
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (typeof arg === "string") {
+          for (let j = 0; j < WATCHED_LOG_TAGS.length; j++) {
+            if (arg.includes(WATCHED_LOG_TAGS[j])) return true;
+          }
+        } else if (arg instanceof Error) {
+          const text = `${arg.name || ""} ${arg.message || ""}`;
+          for (let j = 0; j < WATCHED_LOG_TAGS.length; j++) {
+            if (text.includes(WATCHED_LOG_TAGS[j])) return true;
+          }
+        }
+      }
+      return false;
+    }
     console.log = function(...args) {
       origLog(...args);
+      if (!hasWatchedTag(args)) return;
       const msg = formatConsoleArgs(args);
-      if (msg.includes("[TheIntroDB]") || msg.includes("[Enhanced]") || msg.includes("[Plugin]") || msg.includes("Episode ID:") || msg.includes("[Aptabase]")) {
-        postEnhancedMessage("log", { level: "info", message: msg });
-      }
+      postEnhancedMessage("log", { level: "info", message: msg });
     };
     console.warn = function(...args) {
       origWarn(...args);
+      if (!hasWatchedTag(args)) return;
       const msg = formatConsoleArgs(args);
-      if (msg.includes("[TheIntroDB]") || msg.includes("[Enhanced]") || msg.includes("[Plugin]") || msg.includes("[Aptabase]")) {
-        postEnhancedMessage("log", { level: "warn", message: msg });
-      }
+      postEnhancedMessage("log", { level: "warn", message: msg });
     };
     console.error = function(...args) {
       origError(...args);
@@ -398,11 +437,9 @@
       const url = typeof resource === "string" ? resource : resource?.url;
       const isGet = !init || !init.method || init.method.toUpperCase() === "GET";
       const isHttp = url && (url.startsWith("http://") || url.startsWith("https://"));
-      const isLoopback = isHttp && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(url);
-      const allowProxyFallback = Boolean(isHttp && isGet && !isLoopback);
       try {
         const res = await originalFetch(resource, cleanInit);
-        if (allowProxyFallback && (res.status >= 300 && res.status < 400 || res.status === 403)) {
+        if (isHttp && isGet && (res.status >= 300 && res.status < 400 || res.status === 403)) {
           console.log(`[Enhanced Fetch] Direct fetch returned status ${res.status} for ${url}, trying Rust proxy fallback...`);
           try {
             const { status, bodyText } = await rustFetch(url);
@@ -417,8 +454,10 @@
         }
         return res;
       } catch (fetchErr) {
-        const isAborted = fetchErr?.name === "AbortError" || Boolean(cleanInit?.signal?.aborted);
-        if (allowProxyFallback && !isAborted) {
+        if (fetchErr?.name === "AbortError" || init?.signal?.aborted) {
+          throw fetchErr;
+        }
+        if (isHttp && isGet) {
           console.log(`[Enhanced Fetch] Direct fetch failed for ${url}, trying Rust proxy fallback... (${fetchErr?.message || fetchErr})`);
           try {
             const { status, bodyText } = await rustFetch(url);
@@ -437,7 +476,7 @@
   }
 
   // src/components/theme-item/theme-item.html
-  var theme_item_default = '<div name="{{ fileName }}-box" tabindex="0" class="addon-whmdO animation-fade-in addon-container-lC5KN button-container-zVLH6" style="margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between; padding: 1.25rem; border-radius: 0.5rem; background-color: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); transition: border-color 0.2s;">\r\n    <div class="info-container-AdMB6" style="flex: 1; min-width: 0; padding-right: 1.5rem;">\r\n        <div class="name-container-qIAg8" title="{{ name }}" style="font-size: 1.15rem; font-weight: 700; color: #fff; margin-bottom: 0.2rem;">{{ name }}</div>\r\n        <div class="version-container-zdPyN" title="{{ version }}" style="font-size: 0.8rem; color: rgba(255, 255, 255, 0.5); margin-bottom: 0.4rem;">{{ version }}</div>\r\n        <div class="description-container-v7Jhe" style="font-size: 0.85rem; color: rgba(255, 255, 255, 0.7); line-height: 1.4;">\r\n            {{ descriptionBlock }}\r\n            {{ authorBlock }}\r\n        </div>\r\n    </div>\r\n    <div class="buttons-container-g0xXr" style="width: auto; flex-shrink: 0;">\r\n        <div class="action-buttons-container-xMVmz" style="display: flex; align-items: center;">\r\n            <div tabindex="-1" class="install-button-container-yfcq5 button-container-zVLH6 theme-update-btn" style="background-color: #f5bf42; color: #16152b; display: none; margin-right: 1rem; cursor: pointer; user-select: none; padding: 0.5rem 1.1rem; border-radius: 0.35rem; font-weight: 700;" id="{{ fileName }}-update" title="Update available">\r\n                <div class="label-OnWh2" style="color: #16152b; font-weight: bold;">Update</div>\r\n            </div>\r\n\r\n            <div tabindex="0" id="{{ fileName }}-delete" title="Delete theme" class="button-container-zVLH6 theme-delete-btn" style="display: {{ deleteDisplay }}; cursor: pointer; margin-right: 0.9rem; align-items: center; justify-content: center; width: 2.2rem; height: 2.2rem; border-radius: 50%; background-color: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.75); transition: background-color 0.2s, color 0.2s;">\r\n                <svg style="width: 1.05rem; height: 1.05rem; fill: currentcolor;" viewBox="0 0 24 24">\r\n                    <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"></path>\r\n                </svg>\r\n            </div>\r\n\r\n            <div tabindex="-1" class="{{ buttonClass }} button-container-zVLH6 theme-apply-btn" data-theme="{{ fileName }}" id="theme-btn-{{ fileName }}" style="cursor: pointer; user-select: none; min-width: 6.5rem; text-align: center; padding: 0.5rem 1.25rem; border-radius: 0.35rem; font-weight: 700;">\r\n                <div class="label-OnWh2" style="color: white; font-weight: bold;">{{ label }}</div>\r\n            </div>\r\n        </div>\r\n    </div>\r\n</div>\r\n';
+  var theme_item_default = '<div name="{{ fileName }}-box" tabindex="0" class="addon-whmdO animation-fade-in addon-container-lC5KN button-container-zVLH6" style="width: 100%; height: 100%; box-sizing: border-box; margin: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 1rem; padding: 1.15rem 1.25rem; border-radius: 0.5rem; background-color: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); transition: border-color 0.2s;">\r\n    <div class="info-container-AdMB6" style="flex: 1; min-width: 0; width: 100%; box-sizing: border-box;">\r\n        <div class="name-container-qIAg8" title="{{ name }}" style="font-size: 1.15rem; font-weight: 700; color: #fff; margin-bottom: 0.2rem; word-break: break-word;">{{ name }}</div>\r\n        <div class="version-container-zdPyN" title="{{ version }}" style="font-size: 0.8rem; color: rgba(255, 255, 255, 0.5); margin-bottom: 0.4rem;">{{ version }}</div>\r\n        <div class="description-container-v7Jhe" style="font-size: 0.85rem; color: rgba(255, 255, 255, 0.7); line-height: 1.4; word-break: break-word;">\r\n            {{ descriptionBlock }}\r\n            {{ authorBlock }}\r\n        </div>\r\n    </div>\r\n    <div class="buttons-container-g0xXr" style="width: 100%; margin-top: auto; padding-top: 0.75rem; border-top: 1px solid rgba(255, 255, 255, 0.07); box-sizing: border-box;">\r\n        <div class="action-buttons-container-xMVmz" style="display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 0.65rem;">\r\n            <div tabindex="-1" class="install-button-container-yfcq5 button-container-zVLH6 theme-update-btn" style="background-color: #f5bf42; color: #16152b; display: none; cursor: pointer; user-select: none; padding: 0.5rem 1.1rem; border-radius: 0.35rem; font-weight: 700;" id="{{ fileName }}-update" title="Update available">\r\n                <div class="label-OnWh2" style="color: #16152b; font-weight: bold;">Update</div>\r\n            </div>\r\n\r\n            <div tabindex="0" id="{{ fileName }}-delete" title="Delete theme" class="button-container-zVLH6 theme-delete-btn" style="display: {{ deleteDisplay }}; cursor: pointer; align-items: center; justify-content: center; width: 2.2rem; height: 2.2rem; border-radius: 50%; background-color: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.75); transition: background-color 0.2s, color 0.2s;">\r\n                <svg style="width: 1.05rem; height: 1.05rem; fill: currentcolor;" viewBox="0 0 24 24">\r\n                    <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"></path>\r\n                </svg>\r\n            </div>\r\n\r\n            <div tabindex="-1" class="{{ buttonClass }} button-container-zVLH6 theme-apply-btn" data-theme="{{ fileName }}" id="theme-btn-{{ fileName }}" style="cursor: pointer; user-select: none; min-width: 6.5rem; text-align: center; padding: 0.5rem 1.25rem; border-radius: 0.35rem; font-weight: 700;">\r\n                <div class="label-OnWh2" style="color: white; font-weight: bold;">{{ label }}</div>\r\n            </div>\r\n        </div>\r\n    </div>\r\n</div>\r\n';
 
   // src/utils/templateCache.ts
   var TemplateCache = class {
@@ -518,7 +557,16 @@
           toggle.classList.toggle("checked");
         });
       });
+      let isClosed = false;
+      const keyHandler = (e) => {
+        if (e.key === "Escape") {
+          handleCloseAndSave();
+        }
+      };
       const handleCloseAndSave = () => {
+        if (isClosed) return;
+        isClosed = true;
+        window.removeEventListener("keydown", keyHandler);
         const newValues = {};
         schema.forEach((setting) => {
           const element = modalElement.querySelector(`[data-key="${setting.key}"]`);
@@ -539,12 +587,6 @@
           handleCloseAndSave();
         }
       });
-      const keyHandler = (e) => {
-        if (e.key === "Escape") {
-          window.removeEventListener("keydown", keyHandler);
-          handleCloseAndSave();
-        }
-      };
       window.addEventListener("keydown", keyHandler);
     },
     _buildToggle: (setting, currentValue) => {
@@ -602,13 +644,6 @@
         </div>`;
     },
     showPrompt: (promptId, title, message, defaultValue = "") => {
-      if (!document.body) {
-        return new Promise((resolve) => {
-          document.addEventListener("DOMContentLoaded", () => {
-            modalManager.showPrompt(promptId, title, message, defaultValue).then(resolve);
-          }, { once: true });
-        });
-      }
       return new Promise((resolve) => {
         const modalId = `prompt-modal-${promptId.replace(/[^a-zA-Z0-9]/g, "")}`;
         document.getElementById(modalId)?.remove();
@@ -641,13 +676,13 @@
       });
     },
     showAlert: (alertType, title, message, buttons = ["OK"]) => {
-      if (!document.body) {
-        return new Promise((resolve) => {
-          document.addEventListener("DOMContentLoaded", () => {
-            modalManager.showAlert(alertType, title, message, buttons).then(resolve);
-          }, { once: true });
-        });
-      }
+      return modalManager._openAlertModal(alertType, title, escapeHtml(message), buttons);
+    },
+    showRichAlert: (alertType, title, bodyHtml, buttons = ["OK"]) => {
+      const wrappedHtml = `<div class="enhanced-rich-html" style="white-space: normal; line-height: 1.55;">${bodyHtml}</div>`;
+      return modalManager._openAlertModal(alertType, title, wrappedHtml, buttons);
+    },
+    _openAlertModal: (alertType, title, renderedMessageHtml, buttons = ["OK"]) => {
       return new Promise((resolve) => {
         const modalId = `alert-modal-${Math.random().toString(36).substring(2, 9)}`;
         document.getElementById(modalId)?.remove();
@@ -665,7 +700,7 @@
         const html = TemplateCache.render(alert_modal_default, {
           modalId,
           title: escapeHtml(title),
-          message: escapeHtml(message),
+          message: renderedMessageHtml,
           buttonsHtml
         });
         document.body.insertAdjacentHTML("beforeend", html);
@@ -704,19 +739,67 @@
         });
         const keyHandler = (e) => {
           if (e.key === "Escape") {
-            closeWithResult(btnList.length > 1 ? 1 : 0);
+            closeWithResult(btnList.length > 1 ? btnList.length - 1 : 0);
           }
         };
         window.addEventListener("keydown", keyHandler);
       });
     },
+    openProgressModal: (id, title, initialMessage) => {
+      const modalId = `progress-modal-${id.replace(/[^a-zA-Z0-9]/g, "")}`;
+      document.getElementById(modalId)?.remove();
+      const bodyHtml = `
+            <div class="enhanced-rich-html" style="white-space: normal;">
+                <div id="${modalId}-msg" style="font-size:0.95rem;color:#f4f4f5;margin-bottom:12px;">${escapeHtml(initialMessage)}</div>
+                <div style="width:100%;height:10px;border-radius:999px;background:rgba(255,255,255,0.1);overflow:hidden;">
+                    <div id="${modalId}-bar" style="width:0%;height:100%;background:var(--accent-color, var(--primary-accent-color, #735bf2));transition:width 0.18s ease;"></div>
+                </div>
+                <div id="${modalId}-detail" style="margin-top:8px;font-size:0.82rem;color:rgba(255,255,255,0.65);font-variant-numeric:tabular-nums;">0%</div>
+            </div>
+        `;
+      const html = TemplateCache.render(alert_modal_default, {
+        modalId,
+        title: escapeHtml(title),
+        message: bodyHtml,
+        buttonsHtml: ""
+      });
+      document.body.insertAdjacentHTML("beforeend", html);
+      const modal = document.getElementById(modalId);
+      const msgEl = document.getElementById(`${modalId}-msg`);
+      const barEl = document.getElementById(`${modalId}-bar`);
+      const detailEl = document.getElementById(`${modalId}-detail`);
+      const btnsContainer = modal?.querySelector(".buttons-container-e_JoR");
+      const setButtons = (buttons) => {
+        if (!btnsContainer) return;
+        btnsContainer.innerHTML = "";
+        buttons.forEach((btnDef) => {
+          const btn = document.createElement("div");
+          btn.setAttribute("tabindex", "0");
+          btn.className = "button-container-zVLH6 alert-dialog-btn";
+          const bg = btnDef.primary ? "background-color: var(--accent-color, var(--primary-accent-color, #735bf2)); color: white;" : "background-color: rgba(255,255,255,0.1); color: #ccc;";
+          btn.setAttribute("style", `cursor: pointer; padding: 10px 22px; border-radius: 4px; font-weight: 600; ${bg}`);
+          const label = document.createElement("div");
+          label.className = "label-wbfsE";
+          label.textContent = btnDef.label;
+          btn.appendChild(label);
+          btn.addEventListener("click", btnDef.onClick);
+          btnsContainer.appendChild(btn);
+        });
+      };
+      return {
+        update: (percent, message, detail = "") => {
+          const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+          if (msgEl) msgEl.textContent = message;
+          if (barEl) barEl.style.width = `${clamped}%`;
+          if (detailEl) detailEl.textContent = detail || `${clamped}%`;
+        },
+        setButtons,
+        close: () => {
+          modal?.remove();
+        }
+      };
+    },
     showToast: (id, title, message, status = "success") => {
-      if (!document.body) {
-        document.addEventListener("DOMContentLoaded", () => {
-          modalManager.showToast(id, title, message, status);
-        }, { once: true });
-        return;
-      }
       let container = document.querySelector(".toasts-container-oKECy");
       if (!container) {
         container = document.createElement("div");
@@ -823,7 +906,7 @@ This will permanently remove the theme file from your themes folder.`,
   }
 
   // src/components/marketplace-tab/marketplace-tab.html
-  var marketplace_tab_default = '<div class="marketplace-inline-view" style="width: 100%; box-sizing: border-box;">\n    <div style="margin-bottom: 1rem;">\n        <label title="Search themes/plugins" style="display: flex; align-items: center; background: var(--surface-background-color, rgba(255, 255, 255, 0.06)); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: var(--border-radius, 0.75rem); padding: 0.65rem 1rem; width: 100%; box-sizing: border-box;">\n            <input id="marketplace-search-input" size="1" autocorrect="off" autocapitalize="off" autocomplete="off" spellcheck="false" tabindex="0" class="search-input-bAgAh" type="text" placeholder="Search themes and plugins..." value="" style="flex: 1; background: transparent; border: none; outline: none; color: var(--foreground-color-primary, #fff); font-size: 1rem;">\n            <svg viewBox="0 0 512 512" style="width: 1.2rem; height: 1.2rem; fill: rgba(255, 255, 255, 0.6); margin-left: 0.5rem; flex-shrink: 0;">\n                <path d="M456.882 415.7999999999997l-93.791-89.45c22.605-28.67 34.784-63.57 34.686-99.44 0-91.54-78.142-166.07-174.125-166.07s-174.125 74.53-174.125 166.17c0 91.54 78.142 166.07 174.125 166.07 37.586 0 74.161-11.61 104.256-33.08l93.79 89.45c3.535 3.04 7.91 5.05 12.604 5.79 4.696 0.74 9.515 0.18 13.887-1.61 4.374-1.79 8.117-4.74 10.788-8.49 2.671-3.76 4.157-8.17 4.284-12.7 0.108-6.11-2.165-12.04-6.379-16.64m-357.62-188.79c-0.01-29.43 11.453-57.8 32.162-79.61 20.709-21.82 49.183-35.49 79.884-38.39 30.7-2.9 61.433 5.2 86.221 22.72 24.787 17.52 41.858 43.2 47.891 72.05 6.034 28.86 0.598 58.83-15.249 84.07s-40.972 43.96-70.489 52.53c-29.518 8.55-61.317 6.33-89.213-6.24s-49.895-34.57-61.718-61.75c-6.258-14.38-9.483-29.81-9.488-45.38" style="fill: currentcolor;"></path>\n            </svg>\n        </label>\n    </div>\n\n    <div tabindex="0" title="Submit your themes and plugins here" style="margin-bottom: 1.25rem; text-align: center;">\n        <a href="https://github.com/REVENGE977/stremio-enhanced-registry" target="_blank" rel="noreferrer" class="enhanced-link" style="display: block; text-decoration: none;">\n            <span class="enhanced-link-label">Submit your themes and plugins here</span>\n        </a>\n    </div>\n\n    <div id="mods-list" style="display: flex; flex-direction: column; gap: 1rem; width: 100%; box-sizing: border-box;">\n        <div id="marketplace-loading" style="padding: 2.5rem; text-align: center; color: rgba(255, 255, 255, 0.7); font-size: 1.05rem;">\n            Loading community plugins &amp; themes...\n        </div>\n    </div>\n</div>\n';
+  var marketplace_tab_default = '<div class="marketplace-inline-view" style="width: 100%; box-sizing: border-box;">\n    <div style="margin-bottom: 1rem;">\n        <label title="Search themes/plugins" style="display: flex; align-items: center; background: var(--surface-background-color, rgba(255, 255, 255, 0.06)); border: 1px solid rgba(255, 255, 255, 0.12); border-radius: var(--border-radius, 0.75rem); padding: 0.65rem 1rem; width: 100%; box-sizing: border-box;">\n            <input id="marketplace-search-input" size="1" autocorrect="off" autocapitalize="off" autocomplete="off" spellcheck="false" tabindex="0" class="search-input-bAgAh" type="text" placeholder="Search themes and plugins..." value="" style="flex: 1; background: transparent; border: none; outline: none; color: var(--foreground-color-primary, #fff); font-size: 1rem;">\n            <svg viewBox="0 0 512 512" style="width: 1.2rem; height: 1.2rem; fill: rgba(255, 255, 255, 0.6); margin-left: 0.5rem; flex-shrink: 0;">\n                <path d="M456.882 415.7999999999997l-93.791-89.45c22.605-28.67 34.784-63.57 34.686-99.44 0-91.54-78.142-166.07-174.125-166.07s-174.125 74.53-174.125 166.17c0 91.54 78.142 166.07 174.125 166.07 37.586 0 74.161-11.61 104.256-33.08l93.79 89.45c3.535 3.04 7.91 5.05 12.604 5.79 4.696 0.74 9.515 0.18 13.887-1.61 4.374-1.79 8.117-4.74 10.788-8.49 2.671-3.76 4.157-8.17 4.284-12.7 0.108-6.11-2.165-12.04-6.379-16.64m-357.62-188.79c-0.01-29.43 11.453-57.8 32.162-79.61 20.709-21.82 49.183-35.49 79.884-38.39 30.7-2.9 61.433 5.2 86.221 22.72 24.787 17.52 41.858 43.2 47.891 72.05 6.034 28.86 0.598 58.83-15.249 84.07s-40.972 43.96-70.489 52.53c-29.518 8.55-61.317 6.33-89.213-6.24s-49.895-34.57-61.718-61.75c-6.258-14.38-9.483-29.81-9.488-45.38" style="fill: currentcolor;"></path>\n            </svg>\n        </label>\n    </div>\n\n    <div tabindex="0" title="Submit your themes and plugins here" style="margin-bottom: 1.25rem; text-align: center;">\n        <a href="https://github.com/REVENGE977/stremio-enhanced-registry" target="_blank" rel="noreferrer" class="enhanced-link" style="display: block; text-decoration: none;">\n            <span class="enhanced-link-label">Submit your themes and plugins here</span>\n        </a>\n    </div>\n\n    <div id="mods-list">\n        <div id="marketplace-loading" style="padding: 2.5rem; text-align: center; color: rgba(255, 255, 255, 0.7); font-size: 1.05rem;">\n            Loading community plugins &amp; themes...\n        </div>\n    </div>\n</div>\n';
 
   // src/components/marketplace-tab/marketplaceTab.ts
   function getMarketplaceTabHtml() {
@@ -831,7 +914,7 @@ This will permanently remove the theme file from your themes folder.`,
   }
 
   // src/components/marketplace-item/marketplace-item.html
-  var marketplace_item_default = '<div name="{{ name }}-box" tabindex="0" class="marketplace-item-card animation-fade-in" style="width: 100%; box-sizing: border-box; margin: 0 0 1rem 0; display: flex; align-items: center; justify-content: space-between; padding: 1.25rem 1.5rem; border-radius: 0.5rem; background-color: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); transition: border-color 0.2s, background-color 0.2s;">\r\n    <div class="marketplace-logo-box" style="width: 4.5rem; height: 4.5rem; flex-shrink: 0; margin-right: 1.25rem; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.35); border-radius: 0.4rem; overflow: hidden; padding: 0.25rem; box-sizing: border-box;">\r\n        {{ logoBlock }}\r\n    </div>\r\n\r\n    <div class="marketplace-info-container" style="flex: 1; min-width: 0; padding-right: 1.5rem; box-sizing: border-box;">\r\n        <div style="display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 0.4rem;">\r\n            <span class="marketplace-title" title="{{ name }}" style="font-size: 1.2rem; font-weight: 700; color: #fff; line-height: 1.35; white-space: normal !important; overflow: visible !important; text-overflow: unset !important; word-break: break-word !important;">{{ name }}</span>\r\n            <span class="marketplace-version" style="font-size: 0.8rem; color: rgba(255, 255, 255, 0.5); font-weight: 500; white-space: nowrap;{{ versionStyle }}">{{ versionLabel }}</span>\r\n            <span style="font-size: 0.725rem; text-transform: uppercase; font-weight: 600; padding: 0.15rem 0.5rem; border-radius: 0.25rem; background: rgba(115, 91, 242, 0.25); color: #b4a2f8; border: 1px solid rgba(115, 91, 242, 0.4); white-space: nowrap;">{{ type }}</span>\r\n        </div>\r\n        <div style="font-size: 0.875rem; color: rgba(255, 255, 255, 0.75); line-height: 1.45; word-break: break-word;">\r\n            <div style="margin-bottom: 0.25rem;"><b>Description:</b> {{ description }}</div>\r\n            <div><b>Author:</b> {{ author }}</div>\r\n        </div>\r\n    </div>\r\n    <div class="marketplace-buttons-container" style="width: auto; flex-shrink: 0; display: flex; align-items: center; gap: 0.75rem; margin-left: 1rem;">\r\n        <div class="action-buttons-container-xMVmz">\r\n            <div tabindex="-1" title="{{ actionbtnTitle }}" class="{{ actionbtnClass }} modActionBtn" data-link="{{ download }}" data-type="{{ type }}" style="cursor: pointer; user-select: none; min-width: 6.5rem; text-align: center; padding: 0.55rem 1.25rem; border-radius: 0.35rem; font-weight: 700; font-size: 0.9rem; transition: all 0.2s ease;">\r\n                <div class="label-OnWh2" style="color: white; font-weight: bold;">{{ actionbtnTitle }}</div>\r\n            </div>\r\n        </div>\r\n        {{ repoBlock }}\r\n    </div>\r\n</div>\r\n';
+  var marketplace_item_default = '<div name="{{ name }}-box" tabindex="0" class="marketplace-item-card animation-fade-in" style="width: 100%; height: 100%; box-sizing: border-box; margin: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 1rem; padding: 1.15rem 1.25rem; border-radius: 0.5rem; background-color: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); transition: border-color 0.2s, background-color 0.2s;">\r\n    <div class="marketplace-card-body" style="display: flex; align-items: flex-start; gap: 1rem; min-width: 0;">\r\n        <div class="marketplace-logo-box" style="width: 4rem; height: 4rem; flex-shrink: 0; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, 0.35); border-radius: 0.4rem; overflow: hidden; padding: 0.25rem; box-sizing: border-box;">\r\n            {{ logoBlock }}\r\n        </div>\r\n\r\n        <div class="marketplace-info-container" style="flex: 1; min-width: 0; box-sizing: border-box;">\r\n            <div style="display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.6rem; margin-bottom: 0.4rem;">\r\n                <span class="marketplace-title" title="{{ name }}" style="font-size: 1.2rem; font-weight: 700; color: #fff; line-height: 1.35; white-space: normal !important; overflow: visible !important; text-overflow: unset !important; word-break: break-word !important;">{{ name }}</span>\r\n                <span class="marketplace-version" style="font-size: 0.8rem; color: rgba(255, 255, 255, 0.5); font-weight: 500; white-space: nowrap;{{ versionStyle }}">{{ versionLabel }}</span>\r\n                <span style="font-size: 0.725rem; text-transform: uppercase; font-weight: 600; padding: 0.15rem 0.5rem; border-radius: 0.25rem; background: rgba(115, 91, 242, 0.25); color: #b4a2f8; border: 1px solid rgba(115, 91, 242, 0.4); white-space: nowrap;">{{ type }}</span>\r\n            </div>\r\n            <div style="font-size: 0.875rem; color: rgba(255, 255, 255, 0.75); line-height: 1.45; word-break: break-word;">\r\n                <div style="margin-bottom: 0.25rem;"><b>Description:</b> {{ description }}</div>\r\n                <div><b>Author:</b> {{ author }}</div>\r\n            </div>\r\n        </div>\r\n    </div>\r\n    <div class="marketplace-buttons-container" style="width: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 0.65rem; margin-top: auto; padding-top: 0.75rem; border-top: 1px solid rgba(255, 255, 255, 0.07); box-sizing: border-box;">\r\n        <div class="action-buttons-container-xMVmz">\r\n            <div tabindex="-1" title="{{ actionbtnTitle }}" class="{{ actionbtnClass }} modActionBtn" data-link="{{ download }}" data-type="{{ type }}" style="cursor: pointer; user-select: none; min-width: 6.5rem; text-align: center; padding: 0.55rem 1.25rem; border-radius: 0.35rem; font-weight: 700; font-size: 0.9rem; transition: all 0.2s ease;">\r\n                <div class="label-OnWh2" style="color: white; font-weight: bold;">{{ actionbtnTitle }}</div>\r\n            </div>\r\n        </div>\r\n        {{ repoBlock }}\r\n    </div>\r\n</div>\r\n';
 
   // src/components/marketplace-item/marketplaceItem.ts
   function createMarketplaceCard(mod, type, isInstalled, onAction, resolvedVersion) {
@@ -1164,7 +1247,7 @@ This will permanently remove the theme file from your themes folder.`,
 
   // src/updates/updateManager.ts
   var currentEnhancedData2 = { plugins: [], themes: [], activeTheme: null };
-  var DEFAULT_CLIENT_VERSION = "5.0.27-enhanced.4";
+  var DEFAULT_CLIENT_VERSION = "5.0.27-enhanced.5";
   var CLIENT_RELEASES_URL = "https://github.com/REVENGE977/stremio-shell-ng-macos/releases/latest";
   var CLIENT_VERSION_SOURCES = [
     {
@@ -1381,45 +1464,58 @@ This will permanently remove the theme file from your themes folder.`,
     return { hasUpdate: false, installedMetaData: installed };
   }
   var inFlightChecks = /* @__PURE__ */ new Set();
-  async function checkForItemUpdatesUI(itemFile, type) {
+  var UPDATE_CHECK_COOLDOWN_MS = 5 * 60 * 1e3;
+  var itemUpdateCache = /* @__PURE__ */ new Map();
+  var lastAutoUpdateCheckAt = 0;
+  var autoUpdateCheckInFlight = false;
+  function bindItemUpdateButton(updateButton, itemFile, type, updateData) {
+    if (!updateData || !updateData.hasUpdate || !updateData.newContent || !updateData.newMetaData) {
+      updateButton.style.display = "none";
+      return false;
+    }
+    updateButton.style.display = "inline-flex";
+    updateButton.setAttribute("title", `Update available: v${updateData.newMetaData.version}`);
+    const label = updateButton.querySelector(".label-OnWh2") || updateButton;
+    label.textContent = `Update (v${updateData.newMetaData.version})`;
+    updateButton.onclick = async (e) => {
+      e.stopPropagation();
+      if (type === "plugin" && updateData.registryVersion !== updateData.newMetaData.version) {
+        const result = await modalManager.showAlert(
+          "warning",
+          "Confirm Update",
+          `This update for ${updateData.installedMetaData?.name || itemFile} (v${updateData.newMetaData.version}) isn't submitted to the registry (Community Marketplace) yet, and thus has not been confirmed safe.
+
+Are you sure you want to update? It's recommended to read the source code of the update before updating.`,
+          ["Yes", "No", "View Source Code"]
+        );
+        if (result === 0) {
+          await applyUpdate(type, itemFile, updateData.newContent, updateData.newMetaData);
+        } else if (result === 2 && updateData.updateUrl) {
+          try {
+            window.open(updateData.updateUrl, "_blank");
+          } catch (_) {
+          }
+        }
+      } else {
+        await applyUpdate(type, itemFile, updateData.newContent, updateData.newMetaData);
+      }
+    };
+    return true;
+  }
+  async function checkForItemUpdatesUI(itemFile, type, force = false) {
     const updateButton = document.getElementById(`${itemFile}-update`);
     if (!updateButton) return false;
+    const cacheKey = `${type}:${itemFile}`;
+    const cached = !force ? itemUpdateCache.get(cacheKey) : void 0;
+    if (cached && Date.now() - cached.checkedAt < UPDATE_CHECK_COOLDOWN_MS) {
+      return bindItemUpdateButton(updateButton, itemFile, type, cached.result);
+    }
     if (inFlightChecks.has(itemFile)) return false;
     inFlightChecks.add(itemFile);
     try {
       const updateData = await checkUpdateData(itemFile, type);
-      if (!updateData || !updateData.hasUpdate || !updateData.newContent || !updateData.newMetaData) {
-        updateButton.style.display = "none";
-        return false;
-      }
-      updateButton.style.display = "inline-flex";
-      updateButton.setAttribute("title", `Update available: v${updateData.newMetaData.version}`);
-      const label = updateButton.querySelector(".label-OnWh2") || updateButton;
-      label.textContent = `Update (v${updateData.newMetaData.version})`;
-      updateButton.onclick = async (e) => {
-        e.stopPropagation();
-        if (type === "plugin" && updateData.registryVersion !== updateData.newMetaData.version) {
-          const result = await modalManager.showAlert(
-            "warning",
-            "Confirm Update",
-            `This update for ${updateData.installedMetaData?.name || itemFile} (v${updateData.newMetaData.version}) isn't submitted to the registry (Community Marketplace) yet, and thus has not been confirmed safe.
-
-Are you sure you want to update? It's recommended to read the source code of the update before updating.`,
-            ["Yes", "No", "View Source Code"]
-          );
-          if (result === 0) {
-            await applyUpdate(type, itemFile, updateData.newContent, updateData.newMetaData);
-          } else if (result === 2 && updateData.updateUrl) {
-            try {
-              window.open(updateData.updateUrl, "_blank");
-            } catch (_) {
-            }
-          }
-        } else {
-          await applyUpdate(type, itemFile, updateData.newContent, updateData.newMetaData);
-        }
-      };
-      return true;
+      itemUpdateCache.set(cacheKey, { checkedAt: Date.now(), result: updateData });
+      return bindItemUpdateButton(updateButton, itemFile, type, updateData);
     } catch (err) {
       console.error(`[Enhanced Update] Error updating UI for ${itemFile}:`, err);
       return false;
@@ -1433,6 +1529,7 @@ Are you sure you want to update? It's recommended to read the source code of the
     if (label) label.textContent = "Updating...";
     if (updateButton) updateButton.style.pointerEvents = "none";
     try {
+      itemUpdateCache.delete(`${type}:${itemFile}`);
       postEnhancedMessage("installMod", {
         modType: type,
         fileName: itemFile,
@@ -1470,6 +1567,14 @@ Are you sure you want to update? It's recommended to read the source code of the
     }
   }
   async function checkForAllUpdates(isManual = false) {
+    const now = Date.now();
+    if (!isManual) {
+      if (autoUpdateCheckInFlight || now - lastAutoUpdateCheckAt < UPDATE_CHECK_COOLDOWN_MS) {
+        return;
+      }
+      autoUpdateCheckInFlight = true;
+      lastAutoUpdateCheckAt = now;
+    }
     if (isManual) {
       modalManager.showToast(
         "check-updates-progress",
@@ -1487,12 +1592,12 @@ Are you sure you want to update? It's recommended to read the source code of the
     try {
       const plugins = currentEnhancedData2.plugins && currentEnhancedData2.plugins.length > 0 ? currentEnhancedData2.plugins : window.__INITIAL_ENHANCED_DATA__?.plugins || [];
       for (const p of plugins) {
-        const hasUp = await checkForItemUpdatesUI(p.fileName, "plugin");
+        const hasUp = await checkForItemUpdatesUI(p.fileName, "plugin", isManual);
         if (hasUp) updateCount++;
       }
       const themes = currentEnhancedData2.themes && currentEnhancedData2.themes.length > 0 ? currentEnhancedData2.themes : window.__INITIAL_ENHANCED_DATA__?.themes || [];
       for (const t of themes) {
-        const hasUp = await checkForItemUpdatesUI(t.fileName, "theme");
+        const hasUp = await checkForItemUpdatesUI(t.fileName, "theme", isManual);
         if (hasUp) updateCount++;
       }
       if (isManual) {
@@ -1513,6 +1618,9 @@ Are you sure you want to update? It's recommended to read the source code of the
         }
       }
     } finally {
+      if (!isManual) {
+        autoUpdateCheckInFlight = false;
+      }
       if (checkBtn) {
         checkBtn.style.pointerEvents = "";
         checkBtn.textContent = "Check for Updates";
@@ -1555,9 +1663,86 @@ Are you sure you want to update? It's recommended to read the source code of the
     }
     return null;
   }
+  function formatInlineMarkdown(escapedLine) {
+    return escapedLine.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_m, text, url) => {
+      return `<a href="${url}" target="_blank" rel="noopener noreferrer" style="color:#a78bfa;text-decoration:underline;">${text}</a>`;
+    }).replace(/`([^`]+)`/g, '<code style="background:rgba(255,255,255,0.1);padding:1px 5px;border-radius:4px;font-size:0.86em;">$1</code>').replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  }
+  function renderPatchNotesMarkdown(markdown) {
+    if (!markdown || !markdown.trim()) {
+      return '<div style="color:rgba(255,255,255,0.55);font-style:italic;">No release notes provided for this release.</div>';
+    }
+    const lines = escapeHtml(markdown).split(/\r?\n/);
+    const out = [];
+    let inList = false;
+    const closeList = () => {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+    };
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        closeList();
+        continue;
+      }
+      if (/^---+$/.test(trimmed)) {
+        closeList();
+        out.push('<hr style="border:none;border-top:1px solid rgba(255,255,255,0.12);margin:10px 0;">');
+        continue;
+      }
+      const headingMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (headingMatch) {
+        closeList();
+        const level = headingMatch[1].length;
+        const size = level === 1 ? "1.08rem" : level === 2 ? "0.98rem" : "0.9rem";
+        out.push(`<div style="font-weight:700;font-size:${size};color:#fff;margin:10px 0 4px;">${formatInlineMarkdown(headingMatch[2])}</div>`);
+        continue;
+      }
+      const bulletMatch = trimmed.match(/^[-*+]\s+(.+)$/);
+      if (bulletMatch) {
+        if (!inList) {
+          out.push('<ul style="margin:4px 0 8px 18px;padding:0;list-style:disc;">');
+          inList = true;
+        }
+        out.push(`<li style="margin:3px 0;color:#e4e4e7;">${formatInlineMarkdown(bulletMatch[1])}</li>`);
+        continue;
+      }
+      closeList();
+      out.push(`<p style="margin:4px 0;color:#d4d4d8;">${formatInlineMarkdown(trimmed)}</p>`);
+    }
+    closeList();
+    return out.join("");
+  }
   async function fetchLatestClientVersion(currentVersion) {
     let bestCandidate = null;
+    let releaseCandidate = null;
     const compareAgainst = currentVersion || getCurrentClientVersion();
+    for (const source of CLIENT_RELEASE_SOURCES) {
+      try {
+        const res = await fetch(source.apiUrl, { cache: "no-store" });
+        if (!res.ok) continue;
+        const data = await res.json();
+        if (!data || data.draft) continue;
+        const version = extractVersionToken(typeof data.name === "string" ? data.name : null) || extractVersionToken(typeof data.tag_name === "string" ? data.tag_name : null);
+        if (version) {
+          const releaseUrl = typeof data.html_url === "string" && data.html_url.trim() ? data.html_url.trim() : source.releaseUrl;
+          releaseCandidate = {
+            version,
+            releaseUrl,
+            tagName: typeof data.tag_name === "string" ? data.tag_name : void 0,
+            releaseName: typeof data.name === "string" ? data.name : void 0,
+            publishedAt: typeof data.published_at === "string" ? data.published_at : void 0,
+            body: typeof data.body === "string" ? data.body : void 0
+          };
+          bestCandidate = releaseCandidate;
+          break;
+        }
+      } catch (err) {
+        console.warn(`[Enhanced Client Update] Failed to fetch latest release from ${source.apiUrl}:`, err);
+      }
+    }
     for (const source of CLIENT_VERSION_SOURCES) {
       try {
         const res = await fetch(source.url, { cache: "no-store" });
@@ -1566,7 +1751,14 @@ Are you sure you want to update? It's recommended to read the source code of the
         const version = extractClientVersionFromRemote(text);
         if (version) {
           if (!bestCandidate || isNewerVersion(version, bestCandidate.version)) {
-            bestCandidate = { version, releaseUrl: source.releaseUrl };
+            bestCandidate = {
+              version,
+              releaseUrl: releaseCandidate?.releaseUrl || source.releaseUrl,
+              tagName: releaseCandidate?.tagName,
+              releaseName: releaseCandidate?.releaseName,
+              publishedAt: releaseCandidate?.publishedAt,
+              body: releaseCandidate?.body
+            };
           }
           if (isNewerVersion(version, compareAgainst)) {
             latestClientVersionCache = bestCandidate;
@@ -1578,28 +1770,39 @@ Are you sure you want to update? It's recommended to read the source code of the
         console.warn(`[Enhanced Client Update] Failed to fetch ${source.url}:`, err);
       }
     }
-    for (const source of CLIENT_RELEASE_SOURCES) {
-      try {
-        const res = await fetch(source.apiUrl, { cache: "no-store" });
-        if (!res.ok) continue;
-        const data = await res.json();
-        if (!data || data.draft) continue;
-        const version = extractVersionToken(typeof data.name === "string" ? data.name : null) || extractVersionToken(typeof data.tag_name === "string" ? data.tag_name : null);
-        if (version) {
-          const releaseUrl = typeof data.html_url === "string" && data.html_url.trim() ? data.html_url.trim() : source.releaseUrl;
-          if (!bestCandidate || isNewerVersion(version, bestCandidate.version)) {
-            bestCandidate = { version, releaseUrl };
-          }
-          break;
-        }
-      } catch (err) {
-        console.warn(`[Enhanced Client Update] Failed to fetch latest release from ${source.apiUrl}:`, err);
-      }
-    }
     if (bestCandidate) {
       latestClientVersionCache = bestCandidate;
     }
     return bestCandidate;
+  }
+  async function showPatchNotesModal(release) {
+    const target = release || getLatestClientVersion() || await fetchLatestClientVersion();
+    if (!target) {
+      modalManager.showToast("patch-notes-err", "Release Notes Unavailable", "Could not fetch release notes from GitHub.", "fail");
+      return;
+    }
+    const dateLine = target.publishedAt ? `Published ${new Date(target.publishedAt).toLocaleDateString()}` : "";
+    const html = `
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px;">
+            <span style="padding:3px 9px;border-radius:999px;background:rgba(123,91,245,0.28);color:#dcd4ff;font-weight:700;font-size:0.82rem;">v${escapeHtml(target.version)}</span>
+            ${dateLine ? `<span style="font-size:0.82rem;color:rgba(255,255,255,0.6);">${escapeHtml(dateLine)}</span>` : ""}
+        </div>
+        <div style="padding:12px 14px;border-radius:8px;background:rgba(0,0,0,0.28);border:1px solid rgba(255,255,255,0.08);">
+            ${renderPatchNotesMarkdown(target.body)}
+        </div>
+    `;
+    const choice = await modalManager.showRichAlert(
+      "info",
+      target.releaseName || `Release Notes (v${target.version})`,
+      html,
+      ["Open Release Page", "Close"]
+    );
+    if (choice === 0) {
+      try {
+        window.open(target.releaseUrl, "_blank");
+      } catch (_) {
+      }
+    }
   }
   async function checkClientUpdate(isManual = false) {
     if (clientUpdateCheckInProgress) return false;
@@ -1644,18 +1847,27 @@ Are you sure you want to update? It's recommended to read the source code of the
       const remParsed = parseClientVersion(remote.version);
       const curBaseStr = curParsed.base.join(".");
       const remBaseStr = remParsed.base.join(".");
-      const curEnhNum = curParsed.enhanced[0] ?? 0;
-      const remEnhNum = remParsed.enhanced[0] ?? 0;
-      const details = `A new version of Stremio Enhanced NG is available!
-
-Installed Version: v${currentVersion} (Base ${curBaseStr}, Enhanced build #${curEnhNum})
-Latest Version: v${remote.version} (Base ${remBaseStr}, Enhanced build #${remEnhNum})
-
-Would you like to open the GitHub Releases page to download the update?`;
-      const choice = await modalManager.showAlert(
+      const curEnhNum = curParsed.enhanced.length > 0 ? curParsed.enhanced.join(".") : "0";
+      const remEnhNum = remParsed.enhanced.length > 0 ? remParsed.enhanced.join(".") : "0";
+      const detailsHtml = `
+            <div style="margin-bottom:10px;color:#e4e4e7;">A new version of <strong>Stremio Enhanced NG</strong> is available!</div>
+            <div style="display:grid;grid-template-columns:auto 1fr;gap:4px 12px;font-size:0.88rem;padding:10px 12px;border-radius:8px;background:rgba(255,255,255,0.05);margin-bottom:12px;">
+                <div style="color:rgba(255,255,255,0.6);">Installed:</div>
+                <div>v${escapeHtml(currentVersion)} (Base ${escapeHtml(curBaseStr)}, Enhanced #${escapeHtml(curEnhNum)})</div>
+                <div style="color:rgba(255,255,255,0.6);">Latest:</div>
+                <div style="color:#a78bfa;font-weight:700;">v${escapeHtml(remote.version)} (Base ${escapeHtml(remBaseStr)}, Enhanced #${escapeHtml(remEnhNum)})</div>
+            </div>
+            ${remote.body ? `
+                <div style="font-size:0.82rem;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:rgba(255,255,255,0.58);margin-bottom:6px;">What's New</div>
+                <div style="padding:10px 12px;border-radius:8px;background:rgba(0,0,0,0.28);border:1px solid rgba(255,255,255,0.08);">
+                    ${renderPatchNotesMarkdown(remote.body)}
+                </div>
+            ` : ""}
+        `;
+      const choice = await modalManager.showRichAlert(
         "info",
         "Client Update Available",
-        details,
+        detailsHtml,
         ["Download / Open Release Page", "Skip This Version", "Later"]
       );
       if (choice === 0) {
@@ -1703,6 +1915,10 @@ Would you like to open the GitHub Releases page to download the update?`;
   function applyThemeCSS(fileName) {
     let activeStyle = document.getElementById("activeTheme");
     if (fileName === "Default" || !fileName) {
+      if (headMutationObserver) {
+        headMutationObserver.disconnect();
+        headMutationObserver = null;
+      }
       if (activeStyle) activeStyle.remove();
       try {
         localStorage.setItem("currentTheme", "Default");
@@ -1782,14 +1998,14 @@ Would you like to open the GitHub Releases page to download the update?`;
       listContainer.querySelectorAll(".theme-apply-btn").forEach((btn) => {
         const targetTheme = (btn.getAttribute("data-theme") || "").toLowerCase();
         const isThisApplied = !currentActive && targetTheme === "default" || currentActive && targetTheme === currentActive;
-        if (isThisApplied) {
-          btn.className = "uninstall-button-container-oV4Yo disabled button-container-zVLH6 theme-apply-btn";
-          const lbl = btn.querySelector(".label-OnWh2");
-          if (lbl) lbl.textContent = "Applied";
-        } else {
-          btn.className = "install-button-container-yfcq5 button-container-zVLH6 theme-apply-btn";
-          const lbl = btn.querySelector(".label-OnWh2");
-          if (lbl) lbl.textContent = "Apply";
+        const nextClass = isThisApplied ? "uninstall-button-container-oV4Yo disabled button-container-zVLH6 theme-apply-btn" : "install-button-container-yfcq5 button-container-zVLH6 theme-apply-btn";
+        const nextLabel = isThisApplied ? "Applied" : "Apply";
+        if (btn.className !== nextClass) {
+          btn.className = nextClass;
+        }
+        const lbl = btn.querySelector(".label-OnWh2");
+        if (lbl && lbl.textContent !== nextLabel) {
+          lbl.textContent = nextLabel;
         }
       });
     }
@@ -1820,14 +2036,14 @@ Would you like to open the GitHub Releases page to download the update?`;
       existingBtns.forEach((btn) => {
         const targetTheme = (btn.getAttribute("data-theme") || "").toLowerCase();
         const isThisApplied = !currentActive && targetTheme === "default" || currentActive && targetTheme === currentActive;
-        if (isThisApplied) {
-          btn.className = "uninstall-button-container-oV4Yo disabled button-container-zVLH6 theme-apply-btn";
-          const lbl = btn.querySelector(".label-OnWh2");
-          if (lbl) lbl.textContent = "Applied";
-        } else {
-          btn.className = "install-button-container-yfcq5 button-container-zVLH6 theme-apply-btn";
-          const lbl = btn.querySelector(".label-OnWh2");
-          if (lbl) lbl.textContent = "Apply";
+        const nextClass = isThisApplied ? "uninstall-button-container-oV4Yo disabled button-container-zVLH6 theme-apply-btn" : "install-button-container-yfcq5 button-container-zVLH6 theme-apply-btn";
+        const nextLabel = isThisApplied ? "Applied" : "Apply";
+        if (btn.className !== nextClass) {
+          btn.className = nextClass;
+        }
+        const lbl = btn.querySelector(".label-OnWh2");
+        if (lbl && lbl.textContent !== nextLabel) {
+          lbl.textContent = nextLabel;
         }
       });
       return;
@@ -1850,7 +2066,7 @@ Would you like to open the GitHub Releases page to download the update?`;
   }
 
   // src/components/plugin-item/plugin-item.html
-  var plugin_item_default = '<div name="{{ fileName }}-box" tabindex="0" class="addon-whmdO animation-fade-in addon-container-lC5KN button-container-zVLH6" style="margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between; padding: 1.25rem; border-radius: 0.5rem; background-color: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); transition: border-color 0.2s;">\r\n    <div class="info-container-AdMB6" style="flex: 1; min-width: 0; padding-right: 1.5rem;">\r\n        <div class="name-container-qIAg8" title="{{ name }}" style="font-size: 1.15rem; font-weight: 700; color: #fff; margin-bottom: 0.2rem;">{{ name }}</div>\r\n        <div class="version-container-zdPyN" title="{{ version }}" style="font-size: 0.8rem; color: rgba(255, 255, 255, 0.5); margin-bottom: 0.4rem;">{{ version }}</div>\r\n        <div class="description-container-v7Jhe" style="font-size: 0.85rem; color: rgba(255, 255, 255, 0.7); line-height: 1.4;">\r\n            {{ descriptionBlock }}\r\n            {{ authorBlock }}\r\n        </div>\r\n    </div>\r\n    <div class="buttons-container-g0xXr" style="width: auto; flex-shrink: 0;">\r\n        <div class="action-buttons-container-xMVmz" style="display: flex; align-items: center;">\r\n            <div tabindex="-1" class="install-button-container-yfcq5 button-container-zVLH6 plugin-update-btn" style="background-color: #f5bf42; color: #16152b; display: none; margin-right: 1.2rem; cursor: pointer; user-select: none; padding: 0.5rem 1.1rem; border-radius: 0.35rem; font-weight: 700;" id="{{ fileName }}-update" title="Update available">\r\n                <div class="label-OnWh2" style="color: #16152b; font-weight: bold;">Update</div>\r\n            </div>\r\n\r\n            <div tabindex="-1" id="{{ fileName }}-settings" title="Plugin settings" class="nav-tab-button-tW6qT nav-tab-button-container-dYhs0 button-container-zVLH6 plugin-settings-btn" style="display: {{ settingsDisplay }}; cursor: pointer; margin-right: 0.75rem; align-items: center; justify-content: center; width: 2.2rem; height: 2.2rem; border-radius: 50%; background-color: rgba(255, 255, 255, 0.08); transition: background-color 0.2s;">\r\n                <svg class="icon-TzPrK" style="width: 1.15rem; height: 1.15rem; fill: currentcolor;" viewBox="0 0 512 512">\r\n                    <path d="M464 250c0-2.7-1-5-3-7l-6-3-26-4-3-2-2-3-1-9v-4l2-2 23-13 5-5v-8l-4-11c-.7-2-2.3-3.7-5-5-2-1.3-4.3-1.7-7-.7l-25 5-4-1-2-2-5-8c-.6-1.1-.8-2.4-.6-3.7.2-1.3.7-2.4 1.6-3.3l17-19 2-7c.7-2.7 0-5-2-7l-7-9c-1.6-2.1-4-3.5-6.6-3.9-2.6-.4-5.3.3-7.4 1.9l-22 13c-.9.9-2.2 1.4-3.5 1.4s-2.6-.5-3.5-1.4l-7-7-2-2v-4l9-24c1.1-2.3 1.3-4.9.6-7.3-.8-2.4-2.4-4.4-4.6-5.7l-10-6c-2-2-4.3-2.3-7-1-2.7.7-5 2-7 4l-16 20-2 2h-4l-9-4-3-2-1-3v-26c.7-2.7 0-5-2-7-1.3-2.7-3.3-4-6-4l-12-2c-2-.7-4.3-.4-7 1l-4 6-9 25-2 3h-13c-1.3.7-2.3.4-3-1l-2-2-9-25c0-2-1.3-4-4-6l-7-1-12 2c-2.7 0-4.7 1.3-6 4-2 2-2.7 4.3-2 7v26l-1 3-3 2-9 4c-2.7.7-4.7 0-6-2l-17-20c-.7-2-2.7-3.3-6-4-2-.7-4.3-.3-7 1l-10 6-5 5v8l10 24v3c0 2-.7 3-2 3l-7 6c-.4.5-.9 1-1.5 1.3-.6.3-1.2.6-1.8.7-.7.1-1.3.1-2-.1-.6-.2-1.2-.5-1.7-.8l-22-14-7-1-7 3-7 9c-1.8 1.9-2.9 4.4-2.9 7s1 5.1 2.9 7l18 20 1 3-1 3-5 9-2 2h-4l-25-4c-2.4-.7-4.9-.4-7.2.7s-3.9 3.1-4.8 5.3l-4 11v7c1.3 3.3 3 5.3 5 6l23 13 2 2v5l-2 8-1 3-3 2-26 4c-2.5.2-4.8 1.4-6.4 3.3-1.7 1.8-2.6 4.3-2.6 6.7v12c0 2.5.9 4.9 2.6 6.7s3.9 3.1 6.4 3.3l26 4 3 2 1 3 2 9v4l-2 2-23 13-5 5v8l4 11c.7 2 2.3 3.7 5 5 2 1.3 4.3 1.7 7 .7l25-5 4 1 2 2 5 8c.7 1.1 1.1 2.3 1.1 3.6 0 1.3-.4 2.5-1.1 3.5l-17 20c-1.7 1.7-2.7 3.9-2.9 6.3-.2 2.4.5 4.8 1.9 6.7l7 9c1.6 2.1 4 3.5 6.6 3.9 2.6.4 5.3-.4 7.4-2l22-13c1.1-.8 2.4-1.1 3.7-.9 1.3.2 2.5.9 3.3 1.9l7 6 2 3v3l-9 24c-1.1 2.3-1.3 4.9-.5 7.3.7 2.4 2.4 4.4 4.5 5.7l10 6c1.1.7 2.4 1.2 3.7 1.5 1.3.2 2.7.2 4-.1 1.3-.3 2.6-.8 3.6-1.6 1.1-.8 2-1.7 2.7-2.8l16-20 5-2 10 4 3 2 1 3v26c-.7 2.7 0 5 2 7 1.3 2.7 3.3 4 6 4l12 2c2.3.2 4.7-.4 6.6-1.7 2-1.3 3.5-3.1 4.4-5.3l9-25 2-2c1.3-1.3 2.3-1.7 3-1.3h10l3 1 2 2 9 25c.7 2 2 3.7 4 5 1.9 1.3 4.3 1.9 6.7 1.7l12-2c2.7-.7 4.7-2 6-4.7.7-2.7.7-5.3.7-7.3v-26l1-3 3-2 9-3c3.3-.7 5.3-.3 6 1.3l17 20c1.4 2 3.5 3.4 5.9 4 2.4.6 4.9.2 7.1-1l10-6 5-5v-8l-10-24v-3l2-3 7-6 4-2 3 1 22 13c2.7 1.3 5 1 7-1l7-9c1-1.3 1.7-2.7 2-4.3.3-1.6.2-3.3-.4-4.8l-17-20-2-3 1-4 5-9 3-2 3-1 25 5c1.2.5 2.6.7 3.9.7 1.3 0 2.6-.4 3.8-1 1.2-.6 2.3-1.4 3.2-2.3.9-1 1.6-2.1 2.1-3.4l3-11v-8l-5-5-23-13-3-2v-5l2-8 1-3 3-2 26-4c2.5-.2 4.8-1.4 6.5-3.3 1.6-1.8 2.5-4.3 2.5-6.7v-12zm-282 94c-1.3 2-3.3 3.7-6 5-2 1.4-4.3 2.3-6.8 2.6-2.4.3-4.9 0-7.2-.8l-6-4c-22.7-24.9-35.3-57.3-35.3-91s12.6-66.1 35.3-91l7-4 7-1c2.5.3 4.9 1.2 7 2.6 2.1 1.4 3.8 3.3 4.9 5.4l46 80c1.4 2.4 2.1 5.2 2.1 8s-.7 5.6-2.1 8l-46 80zm74 47c-10 0-19.3-1-28-3-3.7-.7-7-2.7-9.4-5.6-2.4-2.9-3.7-6.6-3.6-10.3l2-7 46-80 6-6 8-2h92c2.5-.1 5 .4 7.2 1.5s4.2 2.6 5.8 4.6l3 7 1 7c-17 55-68 94-128 94zm7-164l-45-80-2-7c-1.1-3.6 0-7.2 2.2-10.1 2.2-2.9 5.3-5 8.8-5.9 32.7-6.8 66.7-1.2 95.5 15.6 28.8 16.8 50.4 43.7 60.5 75.5l1 7c-.7 3.7-2.7 7-5.6 9.4-2.9 2.4-6.6 3.7-10.4 3.7h-92c-2.7.7-5.3 0-8-2l-6-6.2z"></path>\r\n                </svg>\r\n            </div>\r\n\r\n            <div tabindex="0" id="{{ fileName }}-delete" title="Delete plugin" class="button-container-zVLH6 plugin-delete-btn" style="display: flex; cursor: pointer; margin-right: 0.9rem; align-items: center; justify-content: center; width: 2.2rem; height: 2.2rem; border-radius: 50%; background-color: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.75); transition: background-color 0.2s, color 0.2s;">\r\n                <svg style="width: 1.05rem; height: 1.05rem; fill: currentcolor;" viewBox="0 0 24 24">\r\n                    <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"></path>\r\n                </svg>\r\n            </div>\r\n\r\n            <div tabindex="-1" class="toggle-container-lZfHP button-container-zVLH6 plugin-toggle {{ checkedClass }}" data-plugin="{{ fileName }}" style="outline: none; cursor: pointer;">\r\n                <div class="toggle-toOWM"></div>\r\n            </div>\r\n        </div>\r\n    </div>\r\n</div>\r\n';
+  var plugin_item_default = '<div name="{{ fileName }}-box" tabindex="0" class="addon-whmdO animation-fade-in addon-container-lC5KN button-container-zVLH6" style="width: 100%; height: 100%; box-sizing: border-box; margin: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 1rem; padding: 1.15rem 1.25rem; border-radius: 0.5rem; background-color: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08); transition: border-color 0.2s;">\r\n    <div class="info-container-AdMB6" style="flex: 1; min-width: 0; width: 100%; box-sizing: border-box;">\r\n        <div class="name-container-qIAg8" title="{{ name }}" style="font-size: 1.15rem; font-weight: 700; color: #fff; margin-bottom: 0.2rem; word-break: break-word;">{{ name }}</div>\r\n        <div class="version-container-zdPyN" title="{{ version }}" style="font-size: 0.8rem; color: rgba(255, 255, 255, 0.5); margin-bottom: 0.4rem;">{{ version }}</div>\r\n        <div class="description-container-v7Jhe" style="font-size: 0.85rem; color: rgba(255, 255, 255, 0.7); line-height: 1.4; word-break: break-word;">\r\n            {{ descriptionBlock }}\r\n            {{ authorBlock }}\r\n        </div>\r\n    </div>\r\n    <div class="buttons-container-g0xXr" style="width: 100%; margin-top: auto; padding-top: 0.75rem; border-top: 1px solid rgba(255, 255, 255, 0.07); box-sizing: border-box;">\r\n        <div class="action-buttons-container-xMVmz" style="display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 0.65rem;">\r\n            <div tabindex="-1" class="install-button-container-yfcq5 button-container-zVLH6 plugin-update-btn" style="background-color: #f5bf42; color: #16152b; display: none; cursor: pointer; user-select: none; padding: 0.5rem 1.1rem; border-radius: 0.35rem; font-weight: 700;" id="{{ fileName }}-update" title="Update available">\r\n                <div class="label-OnWh2" style="color: #16152b; font-weight: bold;">Update</div>\r\n            </div>\r\n\r\n            <div tabindex="-1" id="{{ fileName }}-settings" title="Plugin settings" class="nav-tab-button-tW6qT nav-tab-button-container-dYhs0 button-container-zVLH6 plugin-settings-btn" style="display: {{ settingsDisplay }}; cursor: pointer; align-items: center; justify-content: center; width: 2.2rem; height: 2.2rem; border-radius: 50%; background-color: rgba(255, 255, 255, 0.08); transition: background-color 0.2s;">\r\n                <svg class="icon-TzPrK" style="width: 1.15rem; height: 1.15rem; fill: currentcolor;" viewBox="0 0 512 512">\r\n                    <path d="M464 250c0-2.7-1-5-3-7l-6-3-26-4-3-2-2-3-1-9v-4l2-2 23-13 5-5v-8l-4-11c-.7-2-2.3-3.7-5-5-2-1.3-4.3-1.7-7-.7l-25 5-4-1-2-2-5-8c-.6-1.1-.8-2.4-.6-3.7.2-1.3.7-2.4 1.6-3.3l17-19 2-7c.7-2.7 0-5-2-7l-7-9c-1.6-2.1-4-3.5-6.6-3.9-2.6-.4-5.3.3-7.4 1.9l-22 13c-.9.9-2.2 1.4-3.5 1.4s-2.6-.5-3.5-1.4l-7-7-2-2v-4l9-24c1.1-2.3 1.3-4.9.6-7.3-.8-2.4-2.4-4.4-4.6-5.7l-10-6c-2-2-4.3-2.3-7-1-2.7.7-5 2-7 4l-16 20-2 2h-4l-9-4-3-2-1-3v-26c.7-2.7 0-5-2-7-1.3-2.7-3.3-4-6-4l-12-2c-2-.7-4.3-.4-7 1l-4 6-9 25-2 3h-13c-1.3.7-2.3.4-3-1l-2-2-9-25c0-2-1.3-4-4-6l-7-1-12 2c-2.7 0-4.7 1.3-6 4-2 2-2.7 4.3-2 7v26l-1 3-3 2-9 4c-2.7.7-4.7 0-6-2l-17-20c-.7-2-2.7-3.3-6-4-2-.7-4.3-.3-7 1l-10 6-5 5v8l10 24v3c0 2-.7 3-2 3l-7 6c-.4.5-.9 1-1.5 1.3-.6.3-1.2.6-1.8.7-.7.1-1.3.1-2-.1-.6-.2-1.2-.5-1.7-.8l-22-14-7-1-7 3-7 9c-1.8 1.9-2.9 4.4-2.9 7s1 5.1 2.9 7l18 20 1 3-1 3-5 9-2 2h-4l-25-4c-2.4-.7-4.9-.4-7.2.7s-3.9 3.1-4.8 5.3l-4 11v7c1.3 3.3 3 5.3 5 6l23 13 2 2v5l-2 8-1 3-3 2-26 4c-2.5.2-4.8 1.4-6.4 3.3-1.7 1.8-2.6 4.3-2.6 6.7v12c0 2.5.9 4.9 2.6 6.7s3.9 3.1 6.4 3.3l26 4 3 2 1 3 2 9v4l-2 2-23 13-5 5v8l4 11c.7 2 2.3 3.7 5 5 2 1.3 4.3 1.7 7 .7l25-5 4 1 2 2 5 8c.7 1.1 1.1 2.3 1.1 3.6 0 1.3-.4 2.5-1.1 3.5l-17 20c-1.7 1.7-2.7 3.9-2.9 6.3-.2 2.4.5 4.8 1.9 6.7l7 9c1.6 2.1 4 3.5 6.6 3.9 2.6.4 5.3-.4 7.4-2l22-13c1.1-.8 2.4-1.1 3.7-.9 1.3.2 2.5.9 3.3 1.9l7 6 2 3v3l-9 24c-1.1 2.3-1.3 4.9-.5 7.3.7 2.4 2.4 4.4 4.5 5.7l10 6c1.1.7 2.4 1.2 3.7 1.5 1.3.2 2.7.2 4-.1 1.3-.3 2.6-.8 3.6-1.6 1.1-.8 2-1.7 2.7-2.8l16-20 5-2 10 4 3 2 1 3v26c-.7 2.7 0 5 2 7 1.3 2.7 3.3 4 6 4l12 2c2.3.2 4.7-.4 6.6-1.7 2-1.3 3.5-3.1 4.4-5.3l9-25 2-2c1.3-1.3 2.3-1.7 3-1.3h10l3 1 2 2 9 25c.7 2 2 3.7 4 5 1.9 1.3 4.3 1.9 6.7 1.7l12-2c2.7-.7 4.7-2 6-4.7.7-2.7.7-5.3.7-7.3v-26l1-3 3-2 9-3c3.3-.7 5.3-.3 6 1.3l17 20c1.4 2 3.5 3.4 5.9 4 2.4.6 4.9.2 7.1-1l10-6 5-5v-8l-10-24v-3l2-3 7-6 4-2 3 1 22 13c2.7 1.3 5 1 7-1l7-9c1-1.3 1.7-2.7 2-4.3.3-1.6.2-3.3-.4-4.8l-17-20-2-3 1-4 5-9 3-2 3-1 25 5c1.2.5 2.6.7 3.9.7 1.3 0 2.6-.4 3.8-1 1.2-.6 2.3-1.4 3.2-2.3.9-1 1.6-2.1 2.1-3.4l3-11v-8l-5-5-23-13-3-2v-5l2-8 1-3 3-2 26-4c2.5-.2 4.8-1.4 6.5-3.3 1.6-1.8 2.5-4.3 2.5-6.7v-12zm-282 94c-1.3 2-3.3 3.7-6 5-2 1.4-4.3 2.3-6.8 2.6-2.4.3-4.9 0-7.2-.8l-6-4c-22.7-24.9-35.3-57.3-35.3-91s12.6-66.1 35.3-91l7-4 7-1c2.5.3 4.9 1.2 7 2.6 2.1 1.4 3.8 3.3 4.9 5.4l46 80c1.4 2.4 2.1 5.2 2.1 8s-.7 5.6-2.1 8l-46 80zm74 47c-10 0-19.3-1-28-3-3.7-.7-7-2.7-9.4-5.6-2.4-2.9-3.7-6.6-3.6-10.3l2-7 46-80 6-6 8-2h92c2.5-.1 5 .4 7.2 1.5s4.2 2.6 5.8 4.6l3 7 1 7c-17 55-68 94-128 94zm7-164l-45-80-2-7c-1.1-3.6 0-7.2 2.2-10.1 2.2-2.9 5.3-5 8.8-5.9 32.7-6.8 66.7-1.2 95.5 15.6 28.8 16.8 50.4 43.7 60.5 75.5l1 7c-.7 3.7-2.7 7-5.6 9.4-2.9 2.4-6.6 3.7-10.4 3.7h-92c-2.7.7-5.3 0-8-2l-6-6.2z"></path>\r\n                </svg>\r\n            </div>\r\n\r\n            <div tabindex="0" id="{{ fileName }}-delete" title="Delete plugin" class="button-container-zVLH6 plugin-delete-btn" style="display: flex; cursor: pointer; align-items: center; justify-content: center; width: 2.2rem; height: 2.2rem; border-radius: 50%; background-color: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.75); transition: background-color 0.2s, color 0.2s;">\r\n                <svg style="width: 1.05rem; height: 1.05rem; fill: currentcolor;" viewBox="0 0 24 24">\r\n                    <path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"></path>\r\n                </svg>\r\n            </div>\r\n\r\n            <div tabindex="-1" class="toggle-container-lZfHP button-container-zVLH6 plugin-toggle {{ checkedClass }}" data-plugin="{{ fileName }}" style="outline: none; cursor: pointer;">\r\n                <div class="toggle-toOWM"></div>\r\n            </div>\r\n        </div>\r\n    </div>\r\n</div>\r\n';
 
   // src/components/plugin-item/pluginItem.ts
   function createPluginCard(fileName, meta, isEnabled, onToggle) {
@@ -1882,7 +2098,7 @@ Would you like to open the GitHub Releases page to download the update?`;
         onToggle(fileName, newEnabled);
       };
     }
-    const settingsBtn = card.querySelector(`#${fileName}-settings`) || card.querySelector(".plugin-settings-btn");
+    const settingsBtn = card.querySelector(".plugin-settings-btn");
     if (settingsBtn) {
       settingsBtn.onclick = async function(e) {
         e.stopPropagation();
@@ -2511,7 +2727,34 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     function getPluginBaseName(name) {
       return name ? name.replace(/\.plugin\.js$/, "").replace(/\.js$/, "") : "global";
     }
-    async function internalGetSetting(pluginName, key) {
+    let pendingMacrotaskCallbacks = [];
+    let macrotaskScheduled = false;
+    let lastMacrotaskFlushAt = 0;
+    let consecutiveMacrotaskTicks = 0;
+    function yieldToMacrotask(value) {
+      return new Promise((resolve) => {
+        pendingMacrotaskCallbacks.push(() => resolve(value));
+        if (macrotaskScheduled) return;
+        macrotaskScheduled = true;
+        const now = Date.now();
+        if (now - lastMacrotaskFlushAt < 25) {
+          consecutiveMacrotaskTicks++;
+        } else {
+          consecutiveMacrotaskTicks = 0;
+        }
+        const delayMs = consecutiveMacrotaskTicks >= 20 ? 16 : consecutiveMacrotaskTicks >= 5 ? 4 : 0;
+        setTimeout(() => {
+          const callbacks = pendingMacrotaskCallbacks;
+          pendingMacrotaskCallbacks = [];
+          macrotaskScheduled = false;
+          lastMacrotaskFlushAt = Date.now();
+          for (const cb of callbacks) {
+            cb();
+          }
+        }, delayMs);
+      });
+    }
+    function readSettingSync(pluginName, key) {
       const baseName = getPluginBaseName(pluginName);
       const storageKey = `plugin_setting:${baseName}:${key}`;
       const val = localStorage.getItem(storageKey);
@@ -2529,14 +2772,17 @@ Please place server.js in the folder or start Stremio Service. Would you like to
         return val;
       }
     }
-    async function internalGetSettings(pluginName) {
+    function internalGetSetting(pluginName, key) {
+      return yieldToMacrotask(readSettingSync(pluginName, key));
+    }
+    function internalGetSettings(pluginName) {
       const baseName = getPluginBaseName(pluginName);
       const schema = window.__pluginSchemas[baseName] || window.__pluginSchemas[pluginName] || [];
       const result = {};
       for (const item of schema) {
-        result[item.key] = await internalGetSetting(baseName, item.key);
+        result[item.key] = readSettingSync(baseName, item.key);
       }
-      return result;
+      return yieldToMacrotask(result);
     }
     async function internalSaveSetting(pluginName, key, value) {
       const baseName = getPluginBaseName(pluginName);
@@ -2546,6 +2792,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       } catch (e) {
         localStorage.setItem(storageKey, String(value));
       }
+      await yieldToMacrotask(void 0);
       const notifyPayload = { [key]: value };
       const listeners = window.__pluginSettingListeners[baseName] || window.__pluginSettingListeners[pluginName] || [];
       listeners.forEach((cb) => {
@@ -2568,7 +2815,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       console.log(`[Enhanced] Registered settings schema for ${baseName}:`, schema);
       const optBtn = document.getElementById(`${baseName}.plugin.js-settings`) || document.getElementById(`${baseName}-settings`) || document.getElementById(`${pluginName}-settings`);
       if (optBtn) optBtn.style.display = "flex";
-      return Promise.resolve(true);
+      return yieldToMacrotask(true);
     }
     window.__createScopedPluginAPI = function(pluginBaseName) {
       return {
@@ -2815,6 +3062,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       if (shouldBeTransparent) {
         if (!html || !body) return;
         isTransparent = true;
+        setPlayerFallbackStyles(true);
         const playerContainer = document.querySelector(
           '[class*="player-container"], [class*="video-container-v9_vA"]'
         );
@@ -2834,6 +3082,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
         }
       } else if (isTransparent) {
         isTransparent = false;
+        setPlayerFallbackStyles(false);
         modifiedElements.forEach((el) => clearElementTransparent(el));
         modifiedElements.clear();
         if (html) clearElementTransparent(html);
@@ -3376,12 +3625,13 @@ Please place server.js in the folder or start Stremio Service. Would you like to
   var SETTINGS_STYLES = `
 .enhanced-page-container { display: none; }
 .enhanced-open .enhanced-page-container { display: block; }
-.enhanced-open [class*="pane-"] > :not(.enhanced-page-container) { display: none !important; }
+.enhanced-open .enhanced-settings-pane > :not(.enhanced-page-container) { display: none !important; }
 
 #enhanced[data-show="themes"] > .enhanced-category:not([data-category="themes"]),
 #enhanced[data-show="plugins"] > .enhanced-category:not([data-category="plugins"]),
 #enhanced[data-show="marketplace"] > .enhanced-category:not([data-category="marketplace"]),
 #enhanced[data-show="player"] > .enhanced-category:not([data-category="player"]),
+#enhanced[data-show="general"] > .enhanced-category:not([data-category="general"]),
 #enhanced[data-show="server"] > .enhanced-category:not([data-category="server"]),
 #enhanced[data-show="updates"] > .enhanced-category:not([data-category="updates"]) { display: none; }
 
@@ -3420,6 +3670,27 @@ Please place server.js in the folder or start Stremio Service. Would you like to
 .enhanced-option-content .button:hover,
 .enhanced-button:hover { background: var(--accent-color, var(--primary-accent-color, #7b5bf5)); }
 
+.enhanced-select {
+    padding: 0.5rem 0.9rem;
+    border-radius: var(--border-radius, 0.5rem);
+    background: var(--surface-background-color, var(--overlay-color, rgba(255, 255, 255, 0.08)));
+    color: var(--foreground-color-primary, var(--primary-foreground-color, #fff));
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-size: 0.95rem;
+    font-weight: 500;
+    cursor: pointer;
+    outline: none;
+    transition: border-color 0.2s, background-color 0.2s;
+}
+.enhanced-select:hover,
+.enhanced-select:focus {
+    border-color: var(--accent-color, var(--primary-accent-color, #7b5bf5));
+}
+.enhanced-select option {
+    background-color: #161522;
+    color: #fff;
+}
+
 .enhanced-link {
     display: block;
     padding: 0.8rem 1rem;
@@ -3430,6 +3701,162 @@ Please place server.js in the folder or start Stremio Service. Would you like to
 .enhanced-link a { color: inherit; text-decoration: none; }
 .enhanced-link-label { color: var(--foreground-color-primary, var(--primary-foreground-color, #fff)); font-weight: 600; }
 .enhanced-link:hover { background: var(--accent-color, var(--primary-accent-color, #7b5bf5)); }
+
+.enhanced-subsection-title {
+    color: var(--foreground-color-secondary, rgba(255, 255, 255, 0.65));
+    font-size: 0.82rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    margin: 1rem 0 0.55rem 0.2rem;
+}
+.enhanced-option-description {
+    font-size: 0.85rem;
+    color: rgba(255, 255, 255, 0.55);
+    margin-top: 0.25rem;
+}
+.enhanced-shader-group-title {
+    color: var(--foreground-color-secondary, rgba(255, 255, 255, 0.6));
+    font-size: 0.78rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    margin: 0.9rem 0 0.45rem 0.2rem;
+}
+.enhanced-shader-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 0.65rem;
+    margin-bottom: 0.5rem;
+}
+.enhanced-shader-card {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.35rem;
+    padding: 0.85rem 1rem;
+    border-radius: var(--border-radius, 0.75rem);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: var(--surface-background-color, var(--overlay-color, rgba(255, 255, 255, 0.05)));
+    color: var(--foreground-color-primary, var(--primary-foreground-color, #fff));
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.2s, background-color 0.2s, opacity 0.2s;
+}
+.enhanced-shader-card:hover:not(:disabled) {
+    border-color: rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.09);
+}
+.enhanced-shader-card.active {
+    border-color: var(--accent-color, var(--primary-accent-color, #7b5bf5));
+    background: rgba(123, 91, 245, 0.18);
+}
+.enhanced-shader-card:disabled {
+    opacity: 0.65;
+    cursor: wait;
+}
+.enhanced-shader-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+}
+.enhanced-shader-card-name {
+    font-weight: 600;
+    font-size: 0.94rem;
+}
+.enhanced-shader-card-desc {
+    font-size: 0.8rem;
+    line-height: 1.35;
+    color: var(--foreground-color-secondary, rgba(255, 255, 255, 0.58));
+}
+.enhanced-shader-badge {
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 0.14rem 0.5rem;
+    border-radius: 999px;
+    flex-shrink: 0;
+}
+.enhanced-shader-badge.ready {
+    background: rgba(81, 207, 102, 0.18);
+    color: #8ce99a;
+}
+.enhanced-shader-badge.download {
+    background: rgba(255, 255, 255, 0.12);
+    color: rgba(255, 255, 255, 0.82);
+}
+.enhanced-shader-badge.loading {
+    background: rgba(252, 196, 25, 0.2);
+    color: #ffe066;
+}
+.enhanced-patch-notes {
+    margin-top: 0.9rem;
+    padding: 1rem 1.15rem;
+    border-radius: var(--border-radius, 0.75rem);
+    background: var(--surface-background-color, var(--overlay-color, rgba(255, 255, 255, 0.05)));
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    max-height: 300px;
+    overflow-y: auto;
+    font-size: 0.88rem;
+    line-height: 1.5;
+}
+#mods-list,
+#enhanced-plugins-list,
+#enhanced-themes-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+    width: 100%;
+    box-sizing: border-box;
+    align-items: stretch;
+}
+#mods-list > :not(.marketplace-item-card),
+#enhanced-plugins-list > :not(.addon-container-lC5KN),
+#enhanced-themes-list > :not(.addon-container-lC5KN) {
+    grid-column: 1 / -1;
+}
+@media (max-width: 720px) {
+    #mods-list,
+    #enhanced-plugins-list,
+    #enhanced-themes-list {
+        grid-template-columns: 1fr;
+    }
+}
+.enhanced-toolbar-row {
+    flex-wrap: wrap;
+}
+.enhanced-layout-controls {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+}
+.enhanced-icon-button {
+    width: 2.35rem;
+    height: 2.35rem;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-sizing: border-box;
+}
+.enhanced-icon-button.active {
+    background: var(--accent-color, var(--primary-accent-color, #7b5bf5));
+    border-color: transparent;
+}
+#enhanced[data-list-columns="1"] #mods-list,
+#enhanced[data-list-columns="1"] #enhanced-plugins-list,
+#enhanced[data-list-columns="1"] #enhanced-themes-list {
+    grid-template-columns: 1fr;
+}
+.enhanced-page-container.enhanced-wide-layout,
+.enhanced-page-container.enhanced-wide-layout > #enhanced,
+.enhanced-page-container.enhanced-wide-layout > #enhanced > .enhanced-category {
+    max-width: none !important;
+    width: 100% !important;
+    flex: 1 1 100% !important;
+    box-sizing: border-box;
+}
 `;
 
   // src/utils/icons.ts
@@ -3451,19 +3878,273 @@ Please place server.js in the folder or start Stremio Service. Would you like to
   var PLAYER_ICON = `<svg class="icon-TzPrK" style="width: 1.25rem; height: 1.25rem; fill: currentcolor;" viewBox="0 0 24 24">
     <path d="M10 16.5l6-4.5-6-4.5v9zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"></path>
 </svg>`;
+  var GENERAL_ICON = `<svg class="icon-TzPrK" style="width: 1.25rem; height: 1.25rem; fill: currentcolor;" viewBox="0 0 24 24">
+    <path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"></path>
+</svg>`;
+  var TWO_COLUMNS_ICON = `<svg viewBox="0 0 24 24" style="width: 1.15rem; height: 1.15rem; fill: currentcolor;">
+    <rect x="3" y="4" width="8" height="7" rx="1.5"></rect>
+    <rect x="13" y="4" width="8" height="7" rx="1.5"></rect>
+    <rect x="3" y="13" width="8" height="7" rx="1.5"></rect>
+    <rect x="13" y="13" width="8" height="7" rx="1.5"></rect>
+</svg>`;
+  var ONE_COLUMN_ICON = `<svg viewBox="0 0 24 24" style="width: 1.15rem; height: 1.15rem; fill: currentcolor;">
+    <rect x="3" y="4" width="18" height="4.5" rx="1.25"></rect>
+    <rect x="3" y="9.75" width="18" height="4.5" rx="1.25"></rect>
+    <rect x="3" y="15.5" width="18" height="4.5" rx="1.25"></rect>
+</svg>`;
+  var WIDE_LIST_ICON = `<svg viewBox="0 0 24 24" style="width: 1.15rem; height: 1.15rem; fill: none; stroke: currentcolor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;">
+    <path d="M3 5v14M21 5v14M7 12h10M10 9l-3 3 3 3M14 9l3 3-3 3"></path>
+</svg>`;
+  var NARROW_LIST_ICON = `<svg viewBox="0 0 24 24" style="width: 1.15rem; height: 1.15rem; fill: none; stroke: currentcolor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;">
+    <path d="M10 5v14M14 5v14M2 12h5M5 9l3 3-3 3M22 12h-5M19 9l-3 3 3 3"></path>
+</svg>`;
+
+  // src/player/chapterMarkers.ts
+  var chapters = [];
+  var chapterMarkersEnabled = true;
+  var initialized = false;
+  var observer2 = null;
+  var renderScheduled = false;
+  function isPlayerRoute2() {
+    const hash = window.location.hash || "";
+    if (hash.startsWith("#/player") || hash.includes("/player/")) return true;
+    return Boolean(document.documentElement?.classList.contains("stremio-player-active"));
+  }
+  function syncChapterObserver() {
+    const shouldObserve = isPlayerRoute2() && chapterMarkersEnabled && chapters.length > 0;
+    if (shouldObserve) {
+      if (observer2 || !document.body) return;
+      const target = document.getElementById("app") || document.body;
+      observer2 = new MutationObserver(() => {
+        if (isPlayerRoute2() && chapterMarkersEnabled && chapters.length > 0) {
+          scheduleRenderChapterTicks();
+        } else {
+          syncChapterObserver();
+        }
+      });
+      observer2.observe(target, { childList: true, subtree: true });
+    } else if (observer2) {
+      observer2.disconnect();
+      observer2 = null;
+    }
+  }
+  function isEditableTarget(target) {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName.toLowerCase();
+    return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
+  }
+  function getDurationSeconds() {
+    const coreDur = Number(PermanentCore.getState?.("player")?.duration || 0) / 1e3;
+    if (Number.isFinite(coreDur) && coreDur > 0) return coreDur;
+    const bridge = document.getElementById("stremio-shell-bridge-video");
+    const bridgeDur = Number(bridge?.duration || 0);
+    return Number.isFinite(bridgeDur) && bridgeDur > 0 ? bridgeDur : 0;
+  }
+  function getCurrentTimeSeconds() {
+    const bridge = document.getElementById("stremio-shell-bridge-video");
+    const bridgeTime = Number(bridge?.currentTime || 0);
+    if (Number.isFinite(bridgeTime) && bridgeTime >= 0) return bridgeTime;
+    const coreTime = Number(PermanentCore.getState?.("player")?.time || 0) / 1e3;
+    return Number.isFinite(coreTime) && coreTime >= 0 ? coreTime : 0;
+  }
+  function isChapterMarkersEnabled() {
+    return chapterMarkersEnabled;
+  }
+  function getChapters() {
+    return chapters;
+  }
+  function getChapterAtTime(timeSec) {
+    if (!chapterMarkersEnabled || chapters.length === 0 || !Number.isFinite(timeSec)) {
+      return null;
+    }
+    let active = null;
+    for (const ch of chapters) {
+      if (ch.time <= timeSec + 0.25) {
+        active = ch;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }
+  function updateChapterMarkersData(data) {
+    if (typeof data.chapterMarkers === "boolean") {
+      chapterMarkersEnabled = data.chapterMarkers;
+      syncChapterMarkersToggle();
+      syncChapterObserver();
+      scheduleRenderChapterTicks();
+    }
+  }
+  function syncChapterMarkersToggle() {
+    const toggle = document.getElementById("chaptermarkersToggle");
+    if (!toggle) return;
+    toggle.classList.toggle("checked", chapterMarkersEnabled);
+    toggle.setAttribute("aria-checked", chapterMarkersEnabled ? "true" : "false");
+  }
+  function scheduleRenderChapterTicks() {
+    if (renderScheduled) return;
+    renderScheduled = true;
+    requestAnimationFrame(() => {
+      renderScheduled = false;
+      renderChapterTicks();
+    });
+  }
+  function renderChapterTicks() {
+    const existingOverlay = document.getElementById("stremio-enhanced-chapter-overlay");
+    if (!chapterMarkersEnabled || chapters.length === 0 || !isPlayerRoute2()) {
+      existingOverlay?.remove();
+      return;
+    }
+    const slider = document.querySelector(
+      '[class*="seek-bar-container-"] [class*="slider-container-"]'
+    );
+    if (!slider) return;
+    const seekContainer = slider.closest('[class*="seek-bar-container-"]');
+    if (slider.classList.contains("disabled") || seekContainer?.querySelector('[class*="live-badge-layer-"]')) {
+      existingOverlay?.remove();
+      return;
+    }
+    const duration = getDurationSeconds();
+    if (!Number.isFinite(duration) || duration <= 0) {
+      existingOverlay?.remove();
+      return;
+    }
+    if (window.getComputedStyle(slider).position === "static") {
+      slider.style.position = "relative";
+    }
+    let overlay = slider.querySelector("#stremio-enhanced-chapter-overlay");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = "stremio-enhanced-chapter-overlay";
+      Object.assign(overlay.style, {
+        position: "absolute",
+        inset: "0",
+        pointerEvents: "none",
+        zIndex: "4",
+        overflow: "visible"
+      });
+      slider.appendChild(overlay);
+    }
+    const signature = `${duration.toFixed(1)}|${chapters.map((c) => `${c.time.toFixed(2)}:${c.title}`).join(",")}`;
+    if (overlay.dataset.signature === signature) return;
+    overlay.dataset.signature = signature;
+    overlay.innerHTML = "";
+    for (const chapter of chapters) {
+      if (chapter.time <= 0.5 || chapter.time >= duration - 0.5) continue;
+      const pct = Math.min(99.5, Math.max(0.5, chapter.time / duration * 100));
+      const tick = document.createElement("div");
+      tick.className = "stremio-enhanced-chapter-tick";
+      Object.assign(tick.style, {
+        position: "absolute",
+        left: `${pct}%`,
+        top: "50%",
+        transform: "translate(-50%, -50%)",
+        width: "2px",
+        height: "10px",
+        borderRadius: "1px",
+        background: "rgba(255, 255, 255, 0.78)",
+        boxShadow: "0 0 3px rgba(0, 0, 0, 0.75)",
+        pointerEvents: "none"
+      });
+      overlay.appendChild(tick);
+    }
+  }
+  function jumpChapter(direction) {
+    if (!chapterMarkersEnabled || chapters.length === 0) return;
+    const now = getCurrentTimeSeconds();
+    let target = null;
+    if (direction > 0) {
+      target = chapters.find((c) => c.time > now + 1) || null;
+    } else {
+      for (let i = chapters.length - 1; i >= 0; i--) {
+        if (chapters[i].time < now - 2) {
+          target = chapters[i];
+          break;
+        }
+      }
+      if (!target && chapters.length > 0) {
+        target = chapters[0];
+      }
+    }
+    if (!target) return;
+    try {
+      const payload = JSON.stringify({
+        type: 6,
+        args: ["mpv-command", ["seek", String(target.time), "absolute"]]
+      });
+      if (window.ipc?.postMessage) {
+        window.ipc.postMessage(payload);
+      } else if (window.chrome?.webview?.postMessage) {
+        window.chrome.webview.postMessage(payload);
+      }
+      modalManager.showToast("chapter-jump", "Chapter", target.title, "info");
+    } catch (_) {
+    }
+  }
+  function setupChapterMarkers() {
+    if (initialized) return;
+    initialized = true;
+    window.__receiveChapters = function(list) {
+      chapters = Array.isArray(list) ? list.filter((c) => c && typeof c.time === "number" && Number.isFinite(c.time)).map((c) => ({ title: String(c.title || "Chapter"), time: c.time })).sort((a, b) => a.time - b.time) : [];
+      const overlay = document.getElementById("stremio-enhanced-chapter-overlay");
+      if (overlay) delete overlay.dataset.signature;
+      syncChapterObserver();
+      scheduleRenderChapterTicks();
+    };
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (!isPlayerRoute2() || !chapterMarkersEnabled || isEditableTarget(e.target)) return;
+        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+          if (e.key === "ArrowRight") {
+            e.preventDefault();
+            e.stopPropagation();
+            jumpChapter(1);
+          } else if (e.key === "ArrowLeft") {
+            e.preventDefault();
+            e.stopPropagation();
+            jumpChapter(-1);
+          }
+        }
+      },
+      true
+    );
+    const onRouteChange = () => {
+      if (isPlayerRoute2()) {
+        postEnhancedMessage("getChapters");
+        syncChapterObserver();
+        scheduleRenderChapterTicks();
+      } else {
+        chapters = [];
+        syncChapterObserver();
+        document.getElementById("stremio-enhanced-chapter-overlay")?.remove();
+      }
+    };
+    window.addEventListener("hashchange", onRouteChange);
+    window.addEventListener("popstate", onRouteChange);
+    if (isPlayerRoute2()) {
+      postEnhancedMessage("getChapters");
+    }
+  }
 
   // src/player/thumbnailPreview.ts
-  var MAX_JS_CACHE_ENTRIES = 150;
+  var MAX_JS_CACHE_ENTRIES = 260;
   var REQUEST_THROTTLE_MS = 80;
   var NORMAL_PREVIEW_WIDTH = 240;
   var PIP_PREVIEW_WIDTH = 160;
+  var MIN_PREVIEW_WIDTH = 160;
+  var MAX_PREVIEW_WIDTH = 360;
   var previewEnabled = true;
-  var initialized = false;
+  var precacheEnabled = true;
+  var configuredPreviewWidth = NORMAL_PREVIEW_WIDTH;
+  var initialized2 = false;
+  var inPlayerRoute = false;
   var currentStreamKey = "";
   var thumbCache = /* @__PURE__ */ new Map();
   var previewEl = null;
   var frameWrapEl = null;
   var imgEl = null;
+  var chapterEl = null;
   var timeEl = null;
   var isVisible = false;
   var draggingSlider = null;
@@ -3477,12 +4158,18 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     return previewEnabled;
   }
   function setThumbnailPreviewEnabledLocal(enabled) {
-    previewEnabled = enabled;
+    previewEnabled = Boolean(enabled);
     if (!previewEnabled) {
       hidePreview();
       thumbCache.clear();
     }
     syncThumbnailPreviewToggle();
+  }
+  function isThumbnailPrecacheEnabled() {
+    return precacheEnabled;
+  }
+  function getThumbnailPreviewSize() {
+    return configuredPreviewWidth;
   }
   function updateThumbnailPreviewData(data) {
     if (typeof data.thumbnailPreview === "boolean") {
@@ -3493,6 +4180,19 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       }
       syncThumbnailPreviewToggle();
     }
+    if (typeof data.thumbnailPrecache === "boolean") {
+      precacheEnabled = data.thumbnailPrecache;
+      syncThumbnailPrecacheToggle();
+    }
+    if (typeof data.thumbnailPreviewSize === "number" && Number.isFinite(data.thumbnailPreviewSize)) {
+      const clamped = Math.min(MAX_PREVIEW_WIDTH, Math.max(MIN_PREVIEW_WIDTH, Math.round(data.thumbnailPreviewSize)));
+      if (clamped !== configuredPreviewWidth) {
+        configuredPreviewWidth = clamped;
+        thumbCache.clear();
+        lastDisplayFrameSize = null;
+      }
+      syncThumbnailPreviewSizeSelect();
+    }
   }
   function syncThumbnailPreviewToggle() {
     const toggle = document.getElementById("thumbnailpreviewToggle");
@@ -3500,7 +4200,18 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     toggle.classList.toggle("checked", previewEnabled);
     toggle.setAttribute("aria-checked", previewEnabled ? "true" : "false");
   }
-  function getDurationSeconds() {
+  function syncThumbnailPrecacheToggle() {
+    const toggle = document.getElementById("thumbnailprecacheToggle");
+    if (!toggle) return;
+    toggle.classList.toggle("checked", precacheEnabled);
+    toggle.setAttribute("aria-checked", precacheEnabled ? "true" : "false");
+  }
+  function syncThumbnailPreviewSizeSelect() {
+    const select = document.getElementById("thumbnailpreviewSizeSelect");
+    if (!select) return;
+    select.value = String(configuredPreviewWidth);
+  }
+  function getDurationSeconds2() {
     const coreDur = Number(PermanentCore.getState?.("player")?.duration || 0) / 1e3;
     if (Number.isFinite(coreDur) && coreDur > 0) return coreDur;
     const bridge = document.getElementById("stremio-shell-bridge-video");
@@ -3527,12 +4238,35 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     }
     return currentStreamKey;
   }
+  function quantizeStepSeconds(duration) {
+    if (!(duration > 0)) return 2;
+    if (duration <= 120) return 0.5;
+    if (duration <= 600) return 2;
+    if (duration <= 2400) return 4;
+    if (duration <= 5400) return 6;
+    return 8;
+  }
   function quantizeTime(timeSec, duration) {
-    const step = duration > 0 && duration <= 120 ? 0.5 : 1;
+    const step = quantizeStepSeconds(duration);
     return Math.round(timeSec / step) * step;
   }
   function makeCacheKey(streamKey, qTime, maxWidth) {
     return `${streamKey}|${qTime.toFixed(1)}|${maxWidth}`;
+  }
+  function findNearestCachedThumbnail(streamKey, targetTime, previewW, maxDeltaSeconds) {
+    const prefix = `${streamKey}|`;
+    const suffix = `|${previewW}`;
+    let best = null;
+    let bestDelta = maxDeltaSeconds;
+    thumbCache.forEach((entry, key) => {
+      if (!key.startsWith(prefix) || !key.endsWith(suffix)) return;
+      const delta = Math.abs(entry.time - targetTime);
+      if (delta <= bestDelta) {
+        bestDelta = delta;
+        best = entry;
+      }
+    });
+    return best;
   }
   function formatTimestamp(seconds) {
     const total = Math.max(0, Math.floor(seconds));
@@ -3587,6 +4321,23 @@ Please place server.js in the folder or start Stremio Service. Would you like to
         opacity: "0",
         transition: "opacity 0.1s ease"
       });
+      chapterEl = document.createElement("div");
+      Object.assign(chapterEl.style, {
+        width: "100%",
+        maxWidth: `${NORMAL_PREVIEW_WIDTH}px`,
+        textAlign: "center",
+        padding: "5px 10px 0px",
+        fontSize: "0.78rem",
+        fontWeight: "600",
+        color: "rgba(205, 196, 255, 0.96)",
+        backgroundColor: "rgba(0, 0, 0, 0.5)",
+        boxSizing: "border-box",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+        display: "none",
+        lineHeight: "1.25"
+      });
       timeEl = document.createElement("div");
       Object.assign(timeEl.style, {
         width: "100%",
@@ -3604,6 +4355,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       timeEl.textContent = "0:00";
       frameWrapEl.appendChild(imgEl);
       previewEl.appendChild(frameWrapEl);
+      previewEl.appendChild(chapterEl);
       previewEl.appendChild(timeEl);
     }
     const playerContainer = document.querySelector('[class*="player-container"]');
@@ -3611,6 +4363,11 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     if (targetParent && previewEl.parentElement !== targetParent) {
       targetParent.appendChild(previewEl);
     }
+  }
+  function clearDisplayedThumbnail() {
+    if (!imgEl) return;
+    imgEl.style.opacity = "0";
+    imgEl.removeAttribute("src");
   }
   function applyThumbToDom(thumb) {
     if (!imgEl || !frameWrapEl) return;
@@ -3630,6 +4387,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       clearTimeout(trailingTimer);
       trailingTimer = null;
     }
+    clearDisplayedThumbnail();
     if (previewEl) {
       previewEl.style.display = "none";
     }
@@ -3669,12 +4427,15 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     if (!seekContainer) return true;
     return seekContainer.querySelector('[class*="live-badge-layer-"]') !== null;
   }
+  function canShowTooltip() {
+    return previewEnabled || isChapterMarkersEnabled() && getChapters().length > 0;
+  }
   function updatePreviewAtPointer(slider, clientX) {
-    if (!previewEnabled || isLiveSeekBar(slider)) {
+    if (!canShowTooltip() || isLiveSeekBar(slider)) {
       hidePreview();
       return;
     }
-    const duration = getDurationSeconds();
+    const duration = getDurationSeconds2();
     if (!Number.isFinite(duration) || duration <= 0) {
       hidePreview();
       return;
@@ -3687,28 +4448,54 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
     const targetTime = ratio * duration;
     const isPip = document.documentElement.classList.contains("stremio-pip-mode");
-    const previewW = isPip ? PIP_PREVIEW_WIDTH : NORMAL_PREVIEW_WIDTH;
+    const previewW = isPip ? Math.min(PIP_PREVIEW_WIDTH, configuredPreviewWidth) : configuredPreviewWidth;
     lastPreviewWidth = previewW;
     lastHoveredTime = targetTime;
     ensurePreviewElement();
     if (!previewEl || !frameWrapEl || !imgEl || !timeEl) return;
-    const streamKey = ensureStreamCacheScope();
-    const qTime = quantizeTime(targetTime, duration);
-    const cacheKey = makeCacheKey(streamKey, qTime, previewW);
-    const cached = thumbCache.get(cacheKey);
-    if (cached) {
-      applyThumbToDom(cached);
-    } else {
-      const defaultH = lastDisplayFrameSize ? Math.round(previewW * lastDisplayFrameSize.height / lastDisplayFrameSize.width) : Math.round(previewW * 9 / 16);
-      frameWrapEl.style.width = `${previewW}px`;
-      frameWrapEl.style.height = `${defaultH}px`;
-      if (!imgEl.getAttribute("src")) {
-        imgEl.style.opacity = "0";
+    if (previewEnabled) {
+      frameWrapEl.style.display = "flex";
+      const streamKey = ensureStreamCacheScope();
+      const step = quantizeStepSeconds(duration);
+      const qTime = quantizeTime(targetTime, duration);
+      const cacheKey = makeCacheKey(streamKey, qTime, previewW);
+      const cached = thumbCache.get(cacheKey);
+      if (cached) {
+        applyThumbToDom(cached);
+      } else {
+        const nearestTol = Math.min(20, Math.max(step * 1.5, duration / 100));
+        const nearest = findNearestCachedThumbnail(streamKey, targetTime, previewW, nearestTol);
+        if (nearest) {
+          applyThumbToDom(nearest);
+          if (Math.abs(nearest.time - targetTime) > step) {
+            dispatchThumbnailRequest(targetTime, previewW);
+          }
+        } else {
+          const defaultH = lastDisplayFrameSize ? Math.round(previewW * lastDisplayFrameSize.height / lastDisplayFrameSize.width) : Math.round(previewW * 9 / 16);
+          frameWrapEl.style.width = `${previewW}px`;
+          frameWrapEl.style.height = `${defaultH}px`;
+          clearDisplayedThumbnail();
+          dispatchThumbnailRequest(targetTime, previewW);
+        }
       }
-      dispatchThumbnailRequest(targetTime, previewW);
+    } else {
+      frameWrapEl.style.display = "none";
+    }
+    const chapter = isChapterMarkersEnabled() ? getChapterAtTime(targetTime) : null;
+    if (chapterEl) {
+      if (chapter && chapter.title) {
+        chapterEl.textContent = chapter.title;
+        chapterEl.style.maxWidth = `${previewEnabled ? previewW : 240}px`;
+        chapterEl.style.display = "block";
+        timeEl.style.borderTop = "none";
+      } else {
+        chapterEl.style.display = "none";
+        timeEl.style.borderTop = "1px solid rgba(255, 255, 255, 0.08)";
+      }
     }
     timeEl.textContent = formatTimestamp(targetTime);
-    const cardWidth = Number.parseFloat(frameWrapEl.style.width) || previewW;
+    previewEl.style.display = "flex";
+    const cardWidth = previewEnabled ? Number.parseFloat(frameWrapEl.style.width) || previewW : Math.max(110, previewEl.offsetWidth || 160);
     const clampedLeft = Math.min(
       window.innerWidth - cardWidth - 12,
       Math.max(12, clientX - cardWidth / 2)
@@ -3716,15 +4503,20 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     const bottomOffset = Math.max(12, window.innerHeight - rect.top + 14);
     previewEl.style.left = `${Math.round(clampedLeft)}px`;
     previewEl.style.bottom = `${Math.round(bottomOffset)}px`;
-    previewEl.style.display = "flex";
     isVisible = true;
   }
+  function updateInPlayerRoute() {
+    const hash = window.location.hash || "";
+    inPlayerRoute = hash.startsWith("#/player") || hash.includes("/player/") || Boolean(document.documentElement?.classList.contains("stremio-player-active"));
+    return inPlayerRoute;
+  }
   function setupThumbnailPreview() {
-    if (initialized) return;
-    initialized = true;
+    if (initialized2) return;
+    initialized2 = true;
+    updateInPlayerRoute();
     window.__receiveThumbnailPreview = function(payload) {
       if (!payload || !payload.dataUrl || !Number.isFinite(payload.time)) return;
-      const duration = getDurationSeconds();
+      const duration = getDurationSeconds2();
       const streamKey = ensureStreamCacheScope();
       const widthKey = payload.width || lastPreviewWidth || NORMAL_PREVIEW_WIDTH;
       const qTime = quantizeTime(payload.time, duration);
@@ -3734,21 +4526,24 @@ Please place server.js in the folder or start Stremio Service. Would you like to
         if (oldest !== void 0) thumbCache.delete(oldest);
       }
       const entry = {
+        time: payload.time,
         dataUrl: payload.dataUrl,
         width: payload.width || NORMAL_PREVIEW_WIDTH,
         height: payload.height || Math.round(NORMAL_PREVIEW_WIDTH * 9 / 16)
       };
       thumbCache.set(cacheKey, entry);
       if (isVisible && previewEnabled && lastHoveredTime >= 0) {
+        const step = quantizeStepSeconds(duration);
         const delta = Math.abs(payload.time - lastHoveredTime);
-        const maxTolerance = Math.max(2.5, duration * 0.015);
-        if (delta <= maxTolerance || !imgEl?.getAttribute("src")) {
+        const maxTolerance = Math.max(step * 1.25, Math.min(15, duration * 5e-3));
+        const hoveredQTime = quantizeTime(lastHoveredTime, duration);
+        if (qTime === hoveredQTime || delta <= maxTolerance) {
           applyThumbToDom(entry);
         }
       }
     };
     document.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || !inPlayerRoute && !updateInPlayerRoute()) return;
       const slider = findSeekSlider(e.target);
       if (slider) {
         draggingSlider = slider;
@@ -3756,7 +4551,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       }
     }, true);
     document.addEventListener("pointermove", (e) => {
-      if (!previewEnabled) {
+      if (!inPlayerRoute || !canShowTooltip()) {
         if (isVisible) hidePreview();
         return;
       }
@@ -3794,14 +4589,468 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       hidePreview();
     });
     const onRouteChange = () => {
-      const inPlayer = window.location.hash.startsWith("#/player") || document.querySelector('[class*="player-container"]') !== null;
-      if (!inPlayer) {
+      if (!updateInPlayerRoute()) {
         draggingSlider = null;
         hidePreview();
       }
     };
     window.addEventListener("hashchange", onRouteChange);
     window.addEventListener("popstate", onRouteChange);
+  }
+
+  // src/player/shaderControls.ts
+  var currentShaderPreset = "off";
+  var shaderPresets = [];
+  var applyingPresetId = null;
+  var initialized3 = false;
+  var popoverEl = null;
+  var osdEl = null;
+  var osdTimer = null;
+  var pendingShaderRequests = /* @__PURE__ */ new Map();
+  function isPlayerRoute3() {
+    const hash = window.location.hash || "";
+    if (hash.startsWith("#/player") || hash.includes("/player/")) return true;
+    return document.querySelector('[class*="player-container"]') !== null;
+  }
+  function isEditableTarget2(target) {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName.toLowerCase();
+    return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
+  }
+  function getActiveShaderPresetName() {
+    const found = shaderPresets.find((p) => p.id === currentShaderPreset);
+    return found ? found.name : currentShaderPreset === "off" ? "Off (Default)" : currentShaderPreset;
+  }
+  function updateShaderControlsData(data) {
+    if (typeof data.shaderPreset === "string" && data.shaderPreset) {
+      currentShaderPreset = data.shaderPreset;
+    }
+    if (Array.isArray(data.shaderPresets)) {
+      shaderPresets = data.shaderPresets;
+    }
+    syncShaderSettingsUI();
+    renderShaderPopover();
+  }
+  function showPlayerOsd(text) {
+    const container = document.querySelector('[class*="player-container"]') || document.body;
+    if (!container) return;
+    if (!osdEl) {
+      osdEl = document.createElement("div");
+      osdEl.id = "stremio-enhanced-shader-osd";
+      Object.assign(osdEl.style, {
+        position: "fixed",
+        top: "20px",
+        right: "24px",
+        zIndex: "2147483200",
+        padding: "8px 14px",
+        borderRadius: "10px",
+        backgroundColor: "rgba(14, 13, 22, 0.88)",
+        border: "1px solid rgba(255, 255, 255, 0.16)",
+        color: "#fff",
+        fontSize: "0.88rem",
+        fontWeight: "600",
+        boxShadow: "0 8px 28px rgba(0, 0, 0, 0.5)",
+        backdropFilter: "blur(12px)",
+        pointerEvents: "none",
+        opacity: "0",
+        transition: "opacity 0.18s ease"
+      });
+    }
+    if (osdEl.parentElement !== container) {
+      container.appendChild(osdEl);
+    }
+    osdEl.textContent = text;
+    osdEl.style.opacity = "1";
+    if (osdTimer) clearTimeout(osdTimer);
+    osdTimer = setTimeout(() => {
+      if (osdEl) osdEl.style.opacity = "0";
+    }, 2400);
+  }
+  async function applyShaderPreset(presetId) {
+    if (applyingPresetId) return false;
+    applyingPresetId = presetId;
+    syncShaderSettingsUI();
+    renderShaderPopover();
+    const preset = shaderPresets.find((p) => p.id === presetId);
+    if (preset && preset.id !== "off" && !preset.installed) {
+      modalManager.showToast(
+        "shader-downloading",
+        "Downloading Shaders",
+        `Installing ${preset.name} GLSL shader(s)...`,
+        "info"
+      );
+      if (isPlayerRoute3()) {
+        showPlayerOsd(`Downloading ${preset.name}...`);
+      }
+    }
+    const result = await new Promise((resolve) => {
+      const id = "sh_" + Math.random().toString(36).substring(2, 9);
+      const timer = setTimeout(() => {
+        if (pendingShaderRequests.has(id)) {
+          pendingShaderRequests.delete(id);
+          resolve({ success: false, preset: presetId, error: "Timed out while applying shader preset." });
+        }
+      }, 12e4);
+      pendingShaderRequests.set(id, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      postEnhancedMessage("setShaderPreset", { id, preset: presetId });
+    });
+    applyingPresetId = null;
+    if (result.success) {
+      currentShaderPreset = result.preset;
+      const name = getActiveShaderPresetName();
+      if (isPlayerRoute3()) {
+        showPlayerOsd(`Shader: ${name}`);
+      } else {
+        modalManager.showToast("shader-applied", "Shader Applied", `Active upscaling preset: ${name}`, "success");
+      }
+    } else {
+      modalManager.showToast(
+        "shader-error",
+        "Shader Error",
+        result.error || "Failed to download or apply shader preset.",
+        "fail"
+      );
+    }
+    syncShaderSettingsUI();
+    renderShaderPopover();
+    return result.success;
+  }
+  function syncShaderSettingsUI() {
+    const container = document.getElementById("enhanced-shaders-grid");
+    if (!container) return;
+    if (shaderPresets.length === 0) {
+      container.innerHTML = `<div class="enhanced-option-description">Loading shader presets...</div>`;
+      return;
+    }
+    const categoryOrder = ["Default", "Sharpening (1:1)", "Anime4K", "FSRCNNX", "ArtCNN"];
+    const grouped = /* @__PURE__ */ new Map();
+    for (const cat of categoryOrder) grouped.set(cat, []);
+    for (const preset of shaderPresets) {
+      if (!grouped.has(preset.category)) grouped.set(preset.category, []);
+      grouped.get(preset.category).push(preset);
+    }
+    let html = "";
+    for (const [category, list] of grouped.entries()) {
+      if (list.length === 0) continue;
+      html += `<div class="enhanced-shader-group-title">${escapeHtml(category)}</div>`;
+      html += `<div class="enhanced-shader-grid">`;
+      for (const preset of list) {
+        const isActive = preset.id === currentShaderPreset;
+        const isLoading = preset.id === applyingPresetId;
+        const badgeText = isLoading ? "Installing..." : preset.id === "off" ? "Bypass" : preset.installed ? "Ready" : "Download";
+        const badgeClass = isLoading ? "loading" : preset.installed || preset.id === "off" ? "ready" : "download";
+        html += `
+                <button type="button"
+                    class="enhanced-shader-card${isActive ? " active" : ""}${isLoading ? " loading" : ""}"
+                    data-shader-preset="${escapeHtml(preset.id)}"
+                    ${applyingPresetId ? "disabled" : ""}>
+                    <div class="enhanced-shader-card-top">
+                        <span class="enhanced-shader-card-name">${escapeHtml(preset.name)}</span>
+                        <span class="enhanced-shader-badge ${badgeClass}">${escapeHtml(badgeText)}</span>
+                    </div>
+                    <div class="enhanced-shader-card-desc">${escapeHtml(preset.description)}</div>
+                </button>
+            `;
+      }
+      html += `</div>`;
+    }
+    container.innerHTML = html;
+    container.querySelectorAll("[data-shader-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-shader-preset");
+        if (id) applyShaderPreset(id);
+      });
+    });
+  }
+  function renderShaderPopover() {
+    if (!popoverEl || popoverEl.style.display === "none") return;
+    const categoryOrder = ["Default", "Sharpening (1:1)", "Anime4K", "FSRCNNX", "ArtCNN"];
+    const grouped = /* @__PURE__ */ new Map();
+    for (const cat of categoryOrder) grouped.set(cat, []);
+    for (const p of shaderPresets) {
+      if (!grouped.has(p.category)) grouped.set(p.category, []);
+      grouped.get(p.category).push(p);
+    }
+    let itemsHtml = "";
+    for (const [cat, list] of grouped.entries()) {
+      if (list.length === 0) continue;
+      itemsHtml += `<div style="font-size:0.7rem;font-weight:700;letter-spacing:0.07em;text-transform:uppercase;color:rgba(255,255,255,0.5);margin:10px 4px 4px;">${escapeHtml(cat)}</div>`;
+      for (const preset of list) {
+        const active = preset.id === currentShaderPreset;
+        const loading = preset.id === applyingPresetId;
+        const tag = loading ? "Installing..." : preset.id === "off" ? "Bypass" : preset.installed ? "Ready" : "Download";
+        itemsHtml += `
+                <button type="button" data-popover-shader="${escapeHtml(preset.id)}" ${applyingPresetId ? "disabled" : ""}
+                    style="width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;margin-bottom:4px;border-radius:8px;border:1px solid ${active ? "var(--accent-color, #7b5bf5)" : "rgba(255,255,255,0.08)"};background:${active ? "rgba(123,91,245,0.25)" : "rgba(255,255,255,0.04)"};color:#fff;cursor:${applyingPresetId ? "wait" : "pointer"};text-align:left;font-size:0.86rem;">
+                    <span style="font-weight:${active ? "700" : "500"};overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(preset.name)}</span>
+                    <span style="font-size:0.72rem;padding:2px 7px;border-radius:999px;background:${active ? "rgba(123,91,245,0.45)" : "rgba(255,255,255,0.1)"};color:rgba(255,255,255,0.88);flex-shrink:0;">${escapeHtml(tag)}</span>
+                </button>
+            `;
+      }
+    }
+    const bodyEl = popoverEl.querySelector("#stremio-enhanced-shader-popover-body");
+    if (bodyEl) {
+      bodyEl.innerHTML = itemsHtml;
+      bodyEl.querySelectorAll("[data-popover-shader]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const id = btn.getAttribute("data-popover-shader");
+          if (id) applyShaderPreset(id);
+        });
+      });
+    }
+  }
+  function closeShaderPopover() {
+    if (popoverEl) {
+      popoverEl.style.display = "none";
+    }
+  }
+  function toggleShaderPopover(force) {
+    const show = force !== void 0 ? force : !(popoverEl && popoverEl.style.display !== "none");
+    if (!show) {
+      closeShaderPopover();
+      return;
+    }
+    if (!popoverEl) {
+      popoverEl = document.createElement("div");
+      popoverEl.id = "stremio-enhanced-shader-popover";
+      Object.assign(popoverEl.style, {
+        position: "fixed",
+        top: "64px",
+        right: "20px",
+        width: "330px",
+        maxHeight: "72vh",
+        display: "none",
+        flexDirection: "column",
+        zIndex: "2147483150",
+        backgroundColor: "rgba(13, 12, 22, 0.94)",
+        border: "1px solid rgba(255, 255, 255, 0.16)",
+        borderRadius: "12px",
+        boxShadow: "0 16px 40px rgba(0, 0, 0, 0.72)",
+        backdropFilter: "blur(16px)",
+        color: "#fff",
+        overflow: "hidden",
+        userSelect: "none"
+      });
+      popoverEl.innerHTML = `
+            <div style="display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid rgba(255,255,255,0.1);">
+                <div>
+                    <div style="font-weight:700;font-size:0.95rem;">Upscaling &amp; GLSL Shaders</div>
+                    <div style="font-size:0.74rem;color:rgba(255,255,255,0.55);margin-top:2px;">Shortcut: Ctrl+Shift+U</div>
+                </div>
+                <button type="button" id="stremio-enhanced-shader-popover-close"
+                    style="background:rgba(255,255,255,0.08);border:none;color:#fff;width:26px;height:26px;border-radius:999px;cursor:pointer;font-size:1rem;line-height:1;">&times;</button>
+            </div>
+            <div id="stremio-enhanced-shader-popover-body" style="padding:8px 12px 12px;overflow-y:auto;"></div>
+        `;
+      popoverEl.querySelector("#stremio-enhanced-shader-popover-close")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeShaderPopover();
+      });
+    }
+    const parent = document.querySelector('[class*="player-container"]') || document.body;
+    if (parent && popoverEl.parentElement !== parent) {
+      parent.appendChild(popoverEl);
+    }
+    popoverEl.style.display = "flex";
+    renderShaderPopover();
+  }
+  function setupShaderControls() {
+    if (initialized3) return;
+    initialized3 = true;
+    window.__receiveShaderPresetResult = function(id, success, preset, error) {
+      const resolver = pendingShaderRequests.get(id);
+      if (resolver) {
+        pendingShaderRequests.delete(id);
+        resolver({ success, preset, error });
+      }
+    };
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (!isPlayerRoute3() || isEditableTarget2(e.target)) return;
+        if (e.key === "Escape" && popoverEl && popoverEl.style.display !== "none") {
+          e.preventDefault();
+          e.stopPropagation();
+          closeShaderPopover();
+          return;
+        }
+        if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === "u") {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleShaderPopover();
+        }
+      },
+      true
+    );
+    document.addEventListener("pointerdown", (e) => {
+      if (!popoverEl || popoverEl.style.display === "none") return;
+      const target = e.target;
+      if (target && !popoverEl.contains(target)) {
+        closeShaderPopover();
+      }
+    });
+    const onRoute = () => {
+      if (!isPlayerRoute3()) {
+        closeShaderPopover();
+      }
+    };
+    window.addEventListener("hashchange", onRoute);
+    window.addEventListener("popstate", onRoute);
+  }
+
+  // src/settings/enhancedSettings.ts
+  var discordRpcEnabled = true;
+  var handlersInitialized = false;
+  var pendingExports = /* @__PURE__ */ new Map();
+  var pendingImports = /* @__PURE__ */ new Map();
+  function isDiscordRpcEnabled() {
+    return discordRpcEnabled;
+  }
+  function syncDiscordRpcToggle() {
+    const toggle = document.getElementById("discordrpcToggle");
+    if (!toggle) return;
+    toggle.classList.toggle("checked", discordRpcEnabled);
+    toggle.setAttribute("aria-checked", discordRpcEnabled ? "true" : "false");
+  }
+  function syncDiscordRpcToCore(enabled) {
+    try {
+      const getState = getActiveGetState();
+      const dispatch = getActiveDispatch();
+      const settings = getState?.("ctx")?.profile?.settings;
+      if (settings && dispatch && settings.discordRpcEnabled !== enabled) {
+        dispatch({
+          action: "Ctx",
+          args: {
+            action: "UpdateSettings",
+            args: {
+              ...settings,
+              discordRpcEnabled: enabled
+            }
+          }
+        });
+      }
+    } catch (_) {
+    }
+  }
+  function updateEnhancedSettingsData(data) {
+    if (typeof data.discordRpc === "boolean") {
+      discordRpcEnabled = data.discordRpc;
+      syncDiscordRpcToggle();
+    }
+  }
+  function setDiscordRpc(enabled) {
+    discordRpcEnabled = enabled;
+    syncDiscordRpcToggle();
+    postEnhancedMessage("setDiscordRpc", { enabled });
+    syncDiscordRpcToCore(enabled);
+  }
+  function setupSettingsTransferHandlers() {
+    if (handlersInitialized) return;
+    handlersInitialized = true;
+    window.__receiveExportSettingsResult = function(id, result) {
+      const resolve = pendingExports.get(id);
+      if (resolve) {
+        pendingExports.delete(id);
+        resolve(result);
+      }
+    };
+    window.__receiveImportSettingsResult = function(id, result) {
+      const resolve = pendingImports.get(id);
+      if (resolve) {
+        pendingImports.delete(id);
+        resolve(result);
+      }
+    };
+  }
+  function collectPluginSettingsFromStorage() {
+    const pluginSettings = {};
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith("plugin_setting:")) continue;
+        const raw = localStorage.getItem(key);
+        if (raw === null) continue;
+        try {
+          pluginSettings[key] = JSON.parse(raw);
+        } catch (_) {
+          pluginSettings[key] = raw;
+        }
+      }
+    } catch (_) {
+    }
+    return pluginSettings;
+  }
+  function applyPluginSettingsToStorage(pluginSettings) {
+    if (!pluginSettings || typeof pluginSettings !== "object") return;
+    try {
+      for (const [key, value] of Object.entries(pluginSettings)) {
+        if (!key.startsWith("plugin_setting:")) continue;
+        try {
+          localStorage.setItem(key, JSON.stringify(value));
+        } catch (_) {
+          localStorage.setItem(key, String(value));
+        }
+      }
+    } catch (_) {
+    }
+  }
+  function exportEnhancedSetup() {
+    setupSettingsTransferHandlers();
+    const id = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const pluginSettings = collectPluginSettingsFromStorage();
+    return new Promise((resolve) => {
+      pendingExports.set(id, (result) => {
+        if (result?.ok) {
+          modalManager.showToast(
+            "settings-export",
+            "Setup Exported",
+            `Saved setup to ${result.path || "settings file"}.`,
+            "success"
+          );
+        } else if (!result?.cancelled) {
+          modalManager.showToast(
+            "settings-export-err",
+            "Export Failed",
+            result?.error || "Could not export settings.",
+            "fail"
+          );
+        }
+        resolve();
+      });
+      postEnhancedMessage("exportSettings", { id, pluginSettings });
+    });
+  }
+  function importEnhancedSetup() {
+    setupSettingsTransferHandlers();
+    const id = `imp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    return new Promise((resolve) => {
+      pendingImports.set(id, (result) => {
+        if (result?.ok) {
+          applyPluginSettingsToStorage(result.pluginSettings);
+          syncDiscordRpcToggle();
+          syncDiscordRpcToCore(discordRpcEnabled);
+          modalManager.showToast(
+            "settings-import",
+            "Setup Imported",
+            "Settings imported successfully. Reload if plugin changes require restart.",
+            "success"
+          );
+        } else if (!result?.cancelled) {
+          modalManager.showToast(
+            "settings-import-err",
+            "Import Failed",
+            result?.error || "Could not import settings.",
+            "fail"
+          );
+        }
+        resolve();
+      });
+      postEnhancedMessage("importSettings", { id });
+    });
   }
 
   // src/components/settings/settingsInjector.ts
@@ -3816,6 +5065,98 @@ Please place server.js in the folder or start Stremio Service. Would you like to
   };
   var ENHANCED_ROUTE = "#/settings/enhanced";
   var DEFAULT_SELECTED_CLASS = "selected-S7SeK";
+  var LIST_COLUMNS_STORAGE_KEY = "enhanced_list_columns";
+  var LIST_WIDTH_STORAGE_KEY = "enhanced_list_width";
+  var LIST_LAYOUT_CATEGORIES = /* @__PURE__ */ new Set(["themes", "plugins", "marketplace"]);
+  var listColumns = (() => {
+    try {
+      return localStorage.getItem(LIST_COLUMNS_STORAGE_KEY) === "1" ? "1" : "2";
+    } catch (_) {
+      return "2";
+    }
+  })();
+  var listWidth = (() => {
+    try {
+      return localStorage.getItem(LIST_WIDTH_STORAGE_KEY) === "wide" ? "wide" : "narrow";
+    } catch (_) {
+      return "narrow";
+    }
+  })();
+  function syncListLayoutUI(activeCategory) {
+    const page = document.getElementById("enhanced");
+    if (page) {
+      page.setAttribute("data-list-columns", listColumns);
+    }
+    const current = activeCategory ?? page?.getAttribute("data-show") ?? "";
+    const container = document.querySelector(".enhanced-page-container");
+    if (container) {
+      container.classList.toggle(
+        "enhanced-wide-layout",
+        listWidth === "wide" && LIST_LAYOUT_CATEGORIES.has(current)
+      );
+    }
+    for (const btn of Array.from(document.querySelectorAll(".enhanced-columns-toggle-btn"))) {
+      btn.innerHTML = listColumns === "2" ? TWO_COLUMNS_ICON : ONE_COLUMN_ICON;
+      const label = listColumns === "2" ? "Switch to 1 column" : "Switch to 2 columns";
+      btn.setAttribute("title", label);
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("aria-pressed", listColumns === "1" ? "true" : "false");
+      btn.classList.toggle("active", listColumns === "1");
+    }
+    for (const btn of Array.from(document.querySelectorAll(".enhanced-width-toggle-btn"))) {
+      btn.innerHTML = listWidth === "wide" ? NARROW_LIST_ICON : WIDE_LIST_ICON;
+      const label = listWidth === "wide" ? "Switch to narrow list" : "Switch to wide list";
+      btn.setAttribute("title", label);
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("aria-pressed", listWidth === "wide" ? "true" : "false");
+      btn.classList.toggle("active", listWidth === "wide");
+    }
+  }
+  function createLayoutControls(sectionKey) {
+    const controls = document.createElement("div");
+    controls.className = "enhanced-layout-controls";
+    const columnsBtn = createOptionButton(`enhanced-${sectionKey}-columns-btn`, "Switch to 1 column");
+    columnsBtn.classList.add("enhanced-columns-toggle-btn", "enhanced-icon-button");
+    columnsBtn.textContent = "";
+    columnsBtn.setAttribute("role", "button");
+    const toggleColumns = () => {
+      listColumns = listColumns === "2" ? "1" : "2";
+      try {
+        localStorage.setItem(LIST_COLUMNS_STORAGE_KEY, listColumns);
+      } catch (_) {
+      }
+      syncListLayoutUI();
+    };
+    columnsBtn.addEventListener("click", toggleColumns);
+    columnsBtn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleColumns();
+      }
+    });
+    const widthBtn = createOptionButton(`enhanced-${sectionKey}-width-btn`, "Switch to wide list");
+    widthBtn.classList.add("enhanced-width-toggle-btn", "enhanced-icon-button");
+    widthBtn.textContent = "";
+    widthBtn.setAttribute("role", "button");
+    const toggleWidth = () => {
+      listWidth = listWidth === "narrow" ? "wide" : "narrow";
+      try {
+        localStorage.setItem(LIST_WIDTH_STORAGE_KEY, listWidth);
+      } catch (_) {
+      }
+      syncListLayoutUI();
+    };
+    widthBtn.addEventListener("click", toggleWidth);
+    widthBtn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleWidth();
+      }
+    });
+    controls.appendChild(columnsBtn);
+    controls.appendChild(widthBtn);
+    return controls;
+  }
   var classOf = (el) => el?.getAttribute("class") ?? "";
   function selectedClass() {
     for (const item of Array.from(document.querySelectorAll(`${SELECTORS.NAV_MENU} a`))) {
@@ -3838,8 +5179,11 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     const current = match ? match[1] || "themes" : "";
     const selected = selectedClass();
     content.classList.toggle("enhanced-open", !!match);
+    const pane = document.querySelector(SELECTORS.SETTINGS_PANE);
+    if (pane) pane.classList.add("enhanced-settings-pane");
     const page = document.getElementById("enhanced");
     if (page) page.setAttribute("data-show", current);
+    syncListLayoutUI(current);
     for (const link of Array.from(document.querySelectorAll("[data-enhanced-item]"))) {
       link.classList.toggle(selected, link.getAttribute("data-enhanced-item") === current);
     }
@@ -3917,6 +5261,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
         { id: "plugins", label: "Plugins", icon: PLUGIN_ICON },
         { id: "marketplace", label: "Marketplace", icon: MARKETPLACE_ICON },
         { id: "player", label: "Player", icon: PLAYER_ICON },
+        { id: "general", label: "General", icon: GENERAL_ICON },
         { id: "server", label: "Streaming Server", icon: SERVER_ICON },
         { id: "updates", label: "Client Updates", icon: UPDATE_ICON }
       ];
@@ -3953,6 +5298,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       const stremioContainer = document.querySelector(SELECTORS.SETTINGS_PAGE_CONTAINER);
       const stremioPage = document.querySelector(SELECTORS.SETTINGS_PAGE);
       if (!pane || !stremioPage) return;
+      pane.classList.add("enhanced-settings-pane");
       const stremioHead = stremioPage.firstElementChild;
       const sampleGroup = document.querySelector(SELECTORS.SETTINGS_GROUP);
       const container = document.createElement("div");
@@ -3972,7 +5318,10 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       openThemesBtn.onclick = () => {
         window.StremioEnhancedAPI.openThemesFolder();
       };
-      themesCategory.appendChild(createOptionRow([openThemesBtn]));
+      const themesRow = createOptionRow([openThemesBtn]);
+      themesRow.classList.add("enhanced-toolbar-row");
+      themesRow.appendChild(createLayoutControls("themes"));
+      themesCategory.appendChild(themesRow);
       const themesList = document.createElement("div");
       themesList.id = "enhanced-themes-list";
       themesCategory.appendChild(themesList);
@@ -3986,17 +5335,38 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       toggleAllPluginsBtn.onclick = () => {
         toggleAllPlugins();
       };
-      pluginsCategory.appendChild(createOptionRow([openPluginsBtn, toggleAllPluginsBtn]));
+      const pluginsRow = createOptionRow([openPluginsBtn, toggleAllPluginsBtn]);
+      pluginsRow.classList.add("enhanced-toolbar-row");
+      pluginsRow.appendChild(createLayoutControls("plugins"));
+      pluginsCategory.appendChild(pluginsRow);
       const pluginsList = document.createElement("div");
       pluginsList.id = "enhanced-plugins-list";
       pluginsCategory.appendChild(pluginsList);
       page.appendChild(pluginsCategory);
       const marketplaceCategory = createCategory("enhanced-marketplace-category", "marketplace", "Community Marketplace", sampleGroup);
+      const marketplaceRow = document.createElement("div");
+      marketplaceRow.className = "enhanced-option enhanced-toolbar-row";
+      const marketplaceLayoutLabel = document.createElement("div");
+      marketplaceLayoutLabel.className = "enhanced-option-heading";
+      const marketplaceLayoutTitle = document.createElement("div");
+      marketplaceLayoutTitle.className = "enhanced-option-label";
+      marketplaceLayoutTitle.textContent = "View Layout";
+      marketplaceLayoutLabel.appendChild(marketplaceLayoutTitle);
+      marketplaceRow.appendChild(marketplaceLayoutLabel);
+      marketplaceRow.appendChild(createLayoutControls("marketplace"));
+      marketplaceCategory.appendChild(marketplaceRow);
       const marketplaceContent = document.createElement("div");
       marketplaceContent.id = "enhanced-marketplace-content";
       marketplaceCategory.appendChild(marketplaceContent);
       page.appendChild(marketplaceCategory);
       const playerCategory = createCategory("enhanced-player-category", "player", "Player", sampleGroup);
+      const createPlayerSubsection = (title) => {
+        const sub = document.createElement("div");
+        sub.className = "enhanced-subsection-title";
+        sub.textContent = title;
+        return sub;
+      };
+      playerCategory.appendChild(createPlayerSubsection("Playback & Overlay"));
       const thumbOption = document.createElement("div");
       thumbOption.className = "enhanced-option";
       const thumbHeading = document.createElement("div");
@@ -4038,7 +5408,221 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       thumbOption.appendChild(thumbHeading);
       thumbOption.appendChild(thumbContent);
       playerCategory.appendChild(thumbOption);
+      const thumbSizeOption = document.createElement("div");
+      thumbSizeOption.className = "enhanced-option";
+      const thumbSizeHeading = document.createElement("div");
+      thumbSizeHeading.className = "enhanced-option-heading";
+      const thumbSizeLabel = document.createElement("div");
+      thumbSizeLabel.className = "enhanced-option-label";
+      thumbSizeLabel.textContent = "Thumbnail Preview Size";
+      const thumbSizeDesc = document.createElement("div");
+      thumbSizeDesc.style.cssText = "font-size: 0.85rem; color: rgba(255, 255, 255, 0.55); margin-top: 0.25rem;";
+      thumbSizeDesc.textContent = "Width of the seek-bar preview popup in standard player mode.";
+      thumbSizeHeading.appendChild(thumbSizeLabel);
+      thumbSizeHeading.appendChild(thumbSizeDesc);
+      const thumbSizeContent = document.createElement("div");
+      thumbSizeContent.className = "enhanced-option-content";
+      const thumbSizeSelect = document.createElement("select");
+      thumbSizeSelect.id = "thumbnailpreviewSizeSelect";
+      thumbSizeSelect.className = "enhanced-select";
+      thumbSizeSelect.setAttribute("title", "Thumbnail Preview Size");
+      [
+        { value: "160", label: "Small (160px)" },
+        { value: "240", label: "Medium (240px)" },
+        { value: "320", label: "Large (320px)" }
+      ].forEach((optData) => {
+        const opt = document.createElement("option");
+        opt.value = optData.value;
+        opt.textContent = optData.label;
+        thumbSizeSelect.appendChild(opt);
+      });
+      thumbSizeSelect.value = String(getThumbnailPreviewSize());
+      thumbSizeSelect.addEventListener("change", () => {
+        const parsed = Number(thumbSizeSelect.value);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          postEnhancedMessage("setThumbnailPreviewSize", { size: parsed });
+        }
+      });
+      thumbSizeContent.appendChild(thumbSizeSelect);
+      thumbSizeOption.appendChild(thumbSizeHeading);
+      thumbSizeOption.appendChild(thumbSizeContent);
+      playerCategory.appendChild(thumbSizeOption);
+      const precacheOption = document.createElement("div");
+      precacheOption.className = "enhanced-option";
+      const precacheHeading = document.createElement("div");
+      precacheHeading.className = "enhanced-option-heading";
+      const precacheLabel = document.createElement("div");
+      precacheLabel.className = "enhanced-option-label";
+      precacheLabel.textContent = "Pre-cache Thumbnails";
+      const precacheDesc = document.createElement("div");
+      precacheDesc.style.cssText = "font-size: 0.85rem; color: rgba(255, 255, 255, 0.55); margin-top: 0.25rem;";
+      precacheDesc.textContent = "Pre-load sparse preview frames in the background on direct/HTTP streams for instant scrubbing (skipped for P2P torrents).";
+      precacheHeading.appendChild(precacheLabel);
+      precacheHeading.appendChild(precacheDesc);
+      const precacheContent = document.createElement("div");
+      precacheContent.className = "enhanced-option-content";
+      const precacheToggle = document.createElement("div");
+      precacheToggle.id = "thumbnailprecacheToggle";
+      precacheToggle.setAttribute("tabindex", "0");
+      precacheToggle.setAttribute("role", "switch");
+      precacheToggle.setAttribute("title", "Pre-cache Thumbnails");
+      precacheToggle.className = `toggle-container-lZfHP button-container-zVLH6${isThumbnailPrecacheEnabled() ? " checked" : ""}`;
+      precacheToggle.setAttribute("aria-checked", isThumbnailPrecacheEnabled() ? "true" : "false");
+      precacheToggle.style.cssText = "outline: none; cursor: pointer;";
+      const precacheKnob = document.createElement("div");
+      precacheKnob.className = "toggle-toOWM";
+      precacheToggle.appendChild(precacheKnob);
+      const onToggleThumbPrecache = () => {
+        const next = !isThumbnailPrecacheEnabled();
+        precacheToggle.classList.toggle("checked", next);
+        precacheToggle.setAttribute("aria-checked", next ? "true" : "false");
+        postEnhancedMessage("setThumbnailPrecache", { enabled: next });
+      };
+      precacheToggle.addEventListener("click", onToggleThumbPrecache);
+      precacheToggle.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onToggleThumbPrecache();
+        }
+      });
+      precacheContent.appendChild(precacheToggle);
+      precacheOption.appendChild(precacheHeading);
+      precacheOption.appendChild(precacheContent);
+      playerCategory.appendChild(precacheOption);
+      const chapterOption = document.createElement("div");
+      chapterOption.className = "enhanced-option";
+      const chapterHeading = document.createElement("div");
+      chapterHeading.className = "enhanced-option-heading";
+      const chapterLabel = document.createElement("div");
+      chapterLabel.className = "enhanced-option-label";
+      chapterLabel.textContent = "Chapter Markers on Seek Bar";
+      const chapterDesc = document.createElement("div");
+      chapterDesc.className = "enhanced-option-description";
+      chapterDesc.textContent = "Show chapter ticks on the seek bar, chapter titles in tooltips, and skip chapters with Alt+Left / Alt+Right.";
+      chapterHeading.appendChild(chapterLabel);
+      chapterHeading.appendChild(chapterDesc);
+      const chapterContent = document.createElement("div");
+      chapterContent.className = "enhanced-option-content";
+      const chapterToggle = document.createElement("div");
+      chapterToggle.id = "chaptermarkersToggle";
+      chapterToggle.setAttribute("tabindex", "0");
+      chapterToggle.setAttribute("role", "switch");
+      chapterToggle.setAttribute("title", "Chapter Markers on Seek Bar");
+      chapterToggle.className = `toggle-container-lZfHP button-container-zVLH6${isChapterMarkersEnabled() ? " checked" : ""}`;
+      chapterToggle.setAttribute("aria-checked", isChapterMarkersEnabled() ? "true" : "false");
+      chapterToggle.style.cssText = "outline: none; cursor: pointer;";
+      const chapterKnob = document.createElement("div");
+      chapterKnob.className = "toggle-toOWM";
+      chapterToggle.appendChild(chapterKnob);
+      const onToggleChapterMarkers = () => {
+        const next = !isChapterMarkersEnabled();
+        chapterToggle.classList.toggle("checked", next);
+        chapterToggle.setAttribute("aria-checked", next ? "true" : "false");
+        postEnhancedMessage("setChapterMarkers", { enabled: next });
+      };
+      chapterToggle.addEventListener("click", onToggleChapterMarkers);
+      chapterToggle.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onToggleChapterMarkers();
+        }
+      });
+      chapterContent.appendChild(chapterToggle);
+      chapterOption.appendChild(chapterHeading);
+      chapterOption.appendChild(chapterContent);
+      playerCategory.appendChild(chapterOption);
+      const statsOption = document.createElement("div");
+      statsOption.className = "enhanced-option";
+      const statsHeading = document.createElement("div");
+      statsHeading.className = "enhanced-option-heading";
+      const statsLabel = document.createElement("div");
+      statsLabel.className = "enhanced-option-label";
+      statsLabel.textContent = "Stats for Nerds & Quick Shader Menu";
+      const statsDesc = document.createElement("div");
+      statsDesc.className = "enhanced-option-description";
+      statsDesc.textContent = "During playback, press I to toggle live codec/HDR/hwdec/cache telemetry, or press Ctrl+Shift+U to switch GLSL shaders live.";
+      statsHeading.appendChild(statsLabel);
+      statsHeading.appendChild(statsDesc);
+      statsOption.appendChild(statsHeading);
+      playerCategory.appendChild(statsOption);
+      playerCategory.appendChild(createPlayerSubsection("Upscaling & GLSL Shaders"));
+      const openShadersBtn = createOptionButton("openshadersfolderBtn", "Open Shaders Folder");
+      openShadersBtn.onclick = () => {
+        postEnhancedMessage("openShadersFolder");
+      };
+      playerCategory.appendChild(createOptionRow([openShadersBtn]));
+      const shadersGrid = document.createElement("div");
+      shadersGrid.id = "enhanced-shaders-grid";
+      playerCategory.appendChild(shadersGrid);
       page.appendChild(playerCategory);
+      const generalCategory = createCategory("enhanced-general-category", "general", "General", sampleGroup);
+      const discordOption = document.createElement("div");
+      discordOption.className = "enhanced-option";
+      const discordHeading = document.createElement("div");
+      discordHeading.className = "enhanced-option-heading";
+      const discordLabel = document.createElement("div");
+      discordLabel.className = "enhanced-option-label";
+      discordLabel.textContent = "Discord Rich Presence";
+      const discordDesc = document.createElement("div");
+      discordDesc.style.cssText = "font-size: 0.85rem; color: rgba(255, 255, 255, 0.55); margin-top: 0.25rem;";
+      discordDesc.textContent = "Show what you are watching on your Discord profile.";
+      discordHeading.appendChild(discordLabel);
+      discordHeading.appendChild(discordDesc);
+      const discordContent = document.createElement("div");
+      discordContent.className = "enhanced-option-content";
+      const discordToggle = document.createElement("div");
+      discordToggle.id = "discordrpcToggle";
+      discordToggle.setAttribute("tabindex", "0");
+      discordToggle.setAttribute("role", "switch");
+      discordToggle.setAttribute("title", "Discord Rich Presence");
+      discordToggle.className = `toggle-container-lZfHP button-container-zVLH6${isDiscordRpcEnabled() ? " checked" : ""}`;
+      discordToggle.setAttribute("aria-checked", isDiscordRpcEnabled() ? "true" : "false");
+      discordToggle.style.cssText = "outline: none; cursor: pointer;";
+      const discordKnob = document.createElement("div");
+      discordKnob.className = "toggle-toOWM";
+      discordToggle.appendChild(discordKnob);
+      const onToggleDiscordRpc = () => {
+        setDiscordRpc(!isDiscordRpcEnabled());
+      };
+      discordToggle.addEventListener("click", onToggleDiscordRpc);
+      discordToggle.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onToggleDiscordRpc();
+        }
+      });
+      discordContent.appendChild(discordToggle);
+      discordOption.appendChild(discordHeading);
+      discordOption.appendChild(discordContent);
+      generalCategory.appendChild(discordOption);
+      const backupOption = document.createElement("div");
+      backupOption.className = "enhanced-option";
+      const backupHeading = document.createElement("div");
+      backupHeading.className = "enhanced-option-heading";
+      const backupLabel = document.createElement("div");
+      backupLabel.className = "enhanced-option-label";
+      backupLabel.textContent = "Backup & Restore";
+      const backupDesc = document.createElement("div");
+      backupDesc.style.cssText = "font-size: 0.85rem; color: rgba(255, 255, 255, 0.55); margin-top: 0.25rem;";
+      backupDesc.textContent = "Export or import settings.json along with saved plugin settings.";
+      backupHeading.appendChild(backupLabel);
+      backupHeading.appendChild(backupDesc);
+      const backupContent = document.createElement("div");
+      backupContent.className = "enhanced-option-content";
+      const exportBtn = createOptionButton("exportsettingsBtn", "Export Setup");
+      exportBtn.onclick = () => {
+        exportEnhancedSetup();
+      };
+      const importBtn = createOptionButton("importsettingsBtn", "Import Setup");
+      importBtn.onclick = () => {
+        importEnhancedSetup();
+      };
+      backupContent.appendChild(exportBtn);
+      backupContent.appendChild(importBtn);
+      backupOption.appendChild(backupHeading);
+      backupOption.appendChild(backupContent);
+      generalCategory.appendChild(backupOption);
+      page.appendChild(generalCategory);
       const serverCategory = createCategory("enhanced-server-category", "server", "Streaming Server", sampleGroup);
       const openServerBtn = createOptionButton("openserverfolderBtn", "Open Server Folder");
       openServerBtn.setAttribute("title", "Open Streaming Server Folder");
@@ -4084,25 +5668,44 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       page.appendChild(serverCategory);
       const updatesCategory = createCategory("enhanced-updates-category", "updates", "Client Updates", sampleGroup);
       const checkClientUpdatesBtn = createOptionButton("checkclientupdatesBtn", "Check for Client Updates");
+      const viewPatchNotesBtn = createOptionButton("viewpatchnotesBtn", "View Patch Notes");
       const openClientReleasesBtn = createOptionButton("openclientreleasesBtn", "View Releases");
       openClientReleasesBtn.setAttribute("title", "View Releases on GitHub");
       const clientVersionInfo = document.createElement("div");
       clientVersionInfo.id = "enhanced-client-version-info";
       clientVersionInfo.style.cssText = "font-size: 0.9rem; color: #a0a0a0; margin-top: 0.5rem; margin-left: 0.2rem;";
+      const patchNotesContainer = document.createElement("div");
+      patchNotesContainer.id = "enhanced-client-patch-notes";
+      patchNotesContainer.className = "enhanced-patch-notes";
+      patchNotesContainer.style.display = "none";
       const renderClientVersionInfo = () => {
         const currentVer = getCurrentClientVersion();
         const latest = getLatestClientVersion();
         if (!latest) {
           clientVersionInfo.innerHTML = `<span style="color: #ddd; font-weight: 600;">Installed Version:</span> v${escapeHtml(currentVer)}`;
+          patchNotesContainer.style.display = "none";
           return;
         }
         const hasUpdate = isNewerVersion(latest.version, currentVer);
         const badge = hasUpdate ? `<span style="color: #fcc419; font-weight: 600;">\u25CF Update available: v${escapeHtml(latest.version)}</span>` : `<span style="color: #51cf66;">\u25CF Up to date (v${escapeHtml(latest.version)})</span>`;
         clientVersionInfo.innerHTML = `<span style="color: #ddd; font-weight: 600;">Installed Version:</span> v${escapeHtml(currentVer)} &bull; ${badge}`;
+        if (latest.body && latest.body.trim()) {
+          const releaseTitle = latest.releaseName || `Release v${latest.version}`;
+          patchNotesContainer.innerHTML = `
+                        <div style="font-weight:700;font-size:0.94rem;color:#fff;margin-bottom:8px;">Latest Release Notes \u2014 ${escapeHtml(releaseTitle)}</div>
+                        ${renderPatchNotesMarkdown(latest.body)}
+                    `;
+          patchNotesContainer.style.display = "block";
+        } else {
+          patchNotesContainer.style.display = "none";
+        }
       };
       checkClientUpdatesBtn.onclick = async () => {
         await checkClientUpdate(true);
         renderClientVersionInfo();
+      };
+      viewPatchNotesBtn.onclick = async () => {
+        await showPatchNotesModal(getLatestClientVersion());
       };
       openClientReleasesBtn.onclick = () => {
         const url = getLatestClientVersion()?.releaseUrl || CLIENT_RELEASES_URL;
@@ -4111,11 +5714,13 @@ Please place server.js in the folder or start Stremio Service. Would you like to
         } catch (_) {
         }
       };
-      updatesCategory.appendChild(createOptionRow([checkClientUpdatesBtn, openClientReleasesBtn]));
+      updatesCategory.appendChild(createOptionRow([checkClientUpdatesBtn, viewPatchNotesBtn, openClientReleasesBtn]));
       updatesCategory.appendChild(clientVersionInfo);
+      updatesCategory.appendChild(patchNotesContainer);
       page.appendChild(updatesCategory);
       container.appendChild(page);
       pane.appendChild(container);
+      syncListLayoutUI();
       renderServerInfo(getCurrentServerStatus());
       getServerStatus().then(renderServerInfo);
       renderClientVersionInfo();
@@ -4129,6 +5734,11 @@ Please place server.js in the folder or start Stremio Service. Would you like to
         window.StremioEnhancedAPI.togglePlugin(fileName, enabled);
       });
       syncThumbnailPreviewToggle();
+      syncThumbnailPrecacheToggle();
+      syncThumbnailPreviewSizeSelect();
+      syncChapterMarkersToggle();
+      syncShaderSettingsUI();
+      syncDiscordRpcToggle();
       updateRoute();
     }).catch((err) => {
       console.warn("[Enhanced] Waiting for settings page:", err);
@@ -4139,8 +5749,10 @@ Please place server.js in the folder or start Stremio Service. Would you like to
   function checkSettings() {
     if (!location.href.includes("#/settings")) {
       isBuilding = false;
+      document.getElementById(SETTINGS_STYLE_ID)?.remove();
       return;
     }
+    injectSettingsStyles();
     updateRoute();
     if (document.getElementById("enhanced") && document.querySelector("[data-enhanced-nav]")) return;
     if (isBuilding && Date.now() - buildStartedAt < 1e4) return;
@@ -4154,6 +5766,430 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     });
   }
 
+  // src/player/statsOverlay.ts
+  var POLL_INTERVAL_MS = 500;
+  var MAX_SPEED_SAMPLES = 30;
+  var statsVisible = false;
+  var initialized4 = false;
+  var pollTimer2 = null;
+  var hudEl = null;
+  var lastStats = null;
+  var lastServerStats = null;
+  var speedHistory = [];
+  var pendingStatsRequests = /* @__PURE__ */ new Map();
+  function isPlayerRoute4() {
+    const hash = window.location.hash || "";
+    if (hash.startsWith("#/player") || hash.includes("/player/")) return true;
+    return document.querySelector('[class*="player-container"]') !== null;
+  }
+  function isEditableTarget3(target) {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName.toLowerCase();
+    return tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
+  }
+  function formatBitrate(bps) {
+    if (!bps || !Number.isFinite(bps) || bps <= 0) return "N/A";
+    if (bps >= 1e6) return `${(bps / 1e6).toFixed(2)} Mbps`;
+    return `${Math.round(bps / 1e3)} kbps`;
+  }
+  function formatRate(bytesPerSec) {
+    if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0 B/s";
+    if (bytesPerSec >= 1048576) return `${(bytesPerSec / 1048576).toFixed(2)} MiB/s`;
+    if (bytesPerSec >= 1024) return `${(bytesPerSec / 1024).toFixed(0)} KiB/s`;
+    return `${Math.round(bytesPerSec)} B/s`;
+  }
+  function formatFps(fps) {
+    if (!fps || !Number.isFinite(fps) || fps <= 0) return "\u2014";
+    return fps.toFixed(2);
+  }
+  function getResolutionBadge(w, h) {
+    if (!w || !h) return "VIDEO";
+    if (h >= 2100 || w >= 3800) return "4K UHD";
+    if (h >= 1400 || w >= 2500) return "1440p";
+    if (h >= 1050 || w >= 1900) return "1080p";
+    if (h >= 700 || w >= 1200) return "720p";
+    return `${w}x${h}`;
+  }
+  function isHdrStream(stats) {
+    const gamma = (stats.colorGamma || "").toLowerCase();
+    const primaries = (stats.colorPrimaries || "").toLowerCase();
+    return gamma === "pq" || gamma === "hlg" || gamma.includes("2084") || primaries.includes("2020");
+  }
+  function buildSparklineSvg(samples) {
+    const width = 260;
+    const height = 28;
+    if (samples.length < 2) {
+      return `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="display:block;opacity:0.35;"><line x1="0" y1="${height - 4}" x2="${width}" y2="${height - 4}" stroke="rgba(255,255,255,0.25)" stroke-width="1"/></svg>`;
+    }
+    const maxVal = Math.max(1024, ...samples);
+    const points = samples.map((val, idx) => {
+      const x = idx / (MAX_SPEED_SAMPLES - 1) * width;
+      const y = height - 3 - Math.max(0, val) / maxVal * (height - 6);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    return `
+        <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="display:block;">
+            <polyline fill="none" stroke="#8b74ff" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" points="${points.join(" ")}" />
+        </svg>
+    `;
+  }
+  function computeVideoScaleFactor(stats) {
+    const srcW = stats.dwidth || stats.width;
+    const srcH = stats.dheight || stats.height;
+    const outW = stats.outputWidth;
+    const outH = stats.outputHeight;
+    if (!srcW || !srcH || !outW || !outH || srcW <= 0 || srcH <= 0 || outW <= 0 || outH <= 0) {
+      return null;
+    }
+    return Math.min(outW / srcW, outH / srcH);
+  }
+  function getShaderActivityStatus(stats, scale) {
+    const shaders = stats.activeShaders || [];
+    if (shaders.length === 0) return null;
+    let alwaysOnCount = 0;
+    let upscalerCount = 0;
+    let firingUpscalers = 0;
+    let minUpscalerThreshold = Infinity;
+    for (const file of shaders) {
+      const lower = file.toLowerCase();
+      if (lower.includes("fsrcnnx") || lower.includes("artcnn")) {
+        upscalerCount++;
+        minUpscalerThreshold = Math.min(minUpscalerThreshold, 1.3);
+        if (scale !== null && scale > 1.3) firingUpscalers++;
+      } else if (lower.includes("anime4k_upscale")) {
+        upscalerCount++;
+        minUpscalerThreshold = Math.min(minUpscalerThreshold, 1.2);
+        if (scale !== null && scale > 1.2) firingUpscalers++;
+      } else if (lower.includes("autodownscale")) {
+      } else {
+        alwaysOnCount++;
+      }
+    }
+    const scaleStr = scale !== null ? `${scale.toFixed(2)}x` : "?";
+    if (upscalerCount > 0 && scale !== null) {
+      if (firingUpscalers > 0) {
+        return {
+          badgeText: `Firing (${scaleStr})`,
+          badgeBg: "rgba(34,197,94,0.22)",
+          badgeColor: "#86efac",
+          detail: `Upscaler active at ${scaleStr} scale`
+        };
+      }
+      if (alwaysOnCount > 0) {
+        return {
+          badgeText: `1:1 Active (${scaleStr})`,
+          badgeBg: "rgba(56,189,248,0.22)",
+          badgeColor: "#7dd3fc",
+          detail: `1:1 restore/sharpen pass active; upscaler needs >${minUpscalerThreshold.toFixed(1)}x scale`
+        };
+      }
+      return {
+        badgeText: `Bypassed (${scaleStr} <= ${minUpscalerThreshold.toFixed(1)}x)`,
+        badgeBg: "rgba(245,158,11,0.24)",
+        badgeColor: "#fcd34d",
+        detail: `Upscaler skipped until output exceeds ${minUpscalerThreshold.toFixed(1)}x source size`
+      };
+    }
+    return {
+      badgeText: alwaysOnCount > 0 ? `Active (${scaleStr})` : "Loaded",
+      badgeBg: "rgba(34,197,94,0.22)",
+      badgeColor: "#86efac",
+      detail: "Running at native resolution"
+    };
+  }
+  function formatPlainDiagnostics(stats) {
+    const res = stats.width && stats.height ? `${stats.width}x${stats.height}` : "Unknown";
+    const outRes = stats.outputWidth && stats.outputHeight ? `${stats.outputWidth}x${stats.outputHeight}` : stats.dwidth && stats.dheight ? `${stats.dwidth}x${stats.dheight}` : res;
+    const scale = computeVideoScaleFactor(stats);
+    const scaleLabel = scale !== null ? ` (${scale.toFixed(2)}x)` : "";
+    const hdr = isHdrStream(stats) ? "HDR" : "SDR";
+    const shaders = stats.activeShaders && stats.activeShaders.length > 0 ? stats.activeShaders.join(", ") : "None";
+    const shaderStatus = getShaderActivityStatus(stats, scale);
+    return [
+      `Title: ${stats.mediaTitle || "N/A"}`,
+      `Video: ${stats.videoCodec || "N/A"} | ${res} -> ${outRes}${scaleLabel} | ${formatFps(stats.estimatedVfFps || stats.containerFps)} fps | ${formatBitrate(stats.videoBitrate)}`,
+      `Color/HDR: ${hdr} (${stats.colorPrimaries || "?"} / ${stats.colorGamma || "?"} / ${stats.pixelFormat || "?"})`,
+      `HWDEC: ${stats.hwdecCurrent || "software"} | Display FPS: ${formatFps(stats.displayFps)}`,
+      `Audio: ${stats.audioCodec || "N/A"} | ${stats.audioChannels || "?"} | ${stats.audioSampleRate ? `${(stats.audioSampleRate / 1e3).toFixed(1)} kHz` : "?"} | ${formatBitrate(stats.audioBitrate)}`,
+      `Sync/Drops: A/V ${stats.avsync !== null && stats.avsync !== void 0 ? `${(stats.avsync * 1e3).toFixed(1)} ms` : "N/A"} | Dropped ${stats.droppedFrames ?? 0} (dec ${stats.decoderDroppedFrames ?? 0})`,
+      `Buffer: ${stats.cacheDuration !== null && stats.cacheDuration !== void 0 ? `${stats.cacheDuration.toFixed(1)}s` : "N/A"} | Speed ${formatRate(stats.cacheSpeed)}`,
+      `Shaders (${getActiveShaderPresetName()}${shaderStatus ? ` - ${shaderStatus.badgeText}` : ""}): ${shaders}`
+    ].join("\n");
+  }
+  function renderHud(stats) {
+    if (!hudEl || !statsVisible) return;
+    const hdr = isHdrStream(stats);
+    const resBadge = getResolutionBadge(stats.width, stats.height);
+    const resText = stats.width && stats.height ? `${stats.width}x${stats.height}` : "\u2014";
+    const outText = stats.outputWidth && stats.outputHeight ? `${stats.outputWidth}x${stats.outputHeight}` : stats.dwidth && stats.dheight ? `${stats.dwidth}x${stats.dheight}` : resText;
+    const scale = computeVideoScaleFactor(stats);
+    const scaleText = scale !== null ? ` (${scale.toFixed(2)}x)` : "";
+    const hwdec = stats.hwdecCurrent || "sw (none)";
+    const shaderLabel = stats.activeShaders && stats.activeShaders.length > 0 ? `${getActiveShaderPresetName()} (${stats.activeShaders.length})` : "Off";
+    const shaderStatus = getShaderActivityStatus(stats, scale);
+    const shaderBadgeHtml = shaderStatus ? `<span style="margin-left:6px;padding:1px 6px;border-radius:999px;font-size:0.68rem;font-weight:700;background:${shaderStatus.badgeBg};color:${shaderStatus.badgeColor};white-space:nowrap;" title="${escapeHtml(shaderStatus.detail)}">${escapeHtml(shaderStatus.badgeText)}</span>` : "";
+    const cacheSec = stats.cacheDuration !== null && stats.cacheDuration !== void 0 ? `${stats.cacheDuration.toFixed(1)} s` : "\u2014";
+    const cacheRate = formatRate(lastServerStats?.downloadSpeed ?? stats.cacheSpeed);
+    const peersInfo = lastServerStats && typeof lastServerStats.peers === "number" ? ` \u2022 ${lastServerStats.peers} peers` : "";
+    const avsync = stats.avsync !== null && stats.avsync !== void 0 ? `${(stats.avsync * 1e3).toFixed(1)} ms` : "\u2014";
+    const bodyEl = hudEl.querySelector("#stremio-enhanced-stats-body");
+    if (!bodyEl) return;
+    bodyEl.innerHTML = `
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;">
+            <span style="padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:rgba(123,91,245,0.28);border:1px solid rgba(139,116,255,0.45);color:#d8cfff;">${escapeHtml(resBadge)}</span>
+            <span style="padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:${hdr ? "rgba(245,158,11,0.25)" : "rgba(255,255,255,0.09)"};color:${hdr ? "#fcd34d" : "#d4d4d8"};">${hdr ? "HDR" : "SDR"}</span>
+            <span style="padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:rgba(255,255,255,0.09);color:#e4e4e7;">${escapeHtml((stats.videoCodec || "unknown").toUpperCase())}</span>
+            <span style="padding:2px 8px;border-radius:999px;font-size:0.72rem;font-weight:700;background:${stats.hwdecCurrent ? "rgba(34,197,94,0.22)" : "rgba(255,255,255,0.09)"};color:${stats.hwdecCurrent ? "#86efac" : "#d4d4d8"};">HWDEC: ${escapeHtml(hwdec)}</span>
+        </div>
+
+        <div style="display:grid;grid-template-columns:88px 1fr;gap:4px 10px;font-size:0.79rem;line-height:1.45;font-variant-numeric:tabular-nums;">
+            <div style="color:rgba(255,255,255,0.52);">Video</div>
+            <div>${escapeHtml(resText)} &rarr; ${escapeHtml(outText)}${escapeHtml(scaleText)} &bull; ${formatFps(stats.estimatedVfFps || stats.containerFps)}/${formatFps(stats.displayFps)} fps &bull; ${escapeHtml(formatBitrate(stats.videoBitrate))}</div>
+
+            <div style="color:rgba(255,255,255,0.52);">Color</div>
+            <div>${escapeHtml(stats.colorPrimaries || "\u2014")} / ${escapeHtml(stats.colorGamma || "\u2014")} / ${escapeHtml(stats.pixelFormat || "\u2014")}${stats.sigPeak ? ` (${stats.sigPeak.toFixed(1)}x)` : ""}</div>
+
+            <div style="color:rgba(255,255,255,0.52);">Audio</div>
+            <div>${escapeHtml(stats.audioCodec || "\u2014")} &bull; ${escapeHtml(stats.audioChannels || "\u2014")}${stats.audioSampleRate ? ` &bull; ${(stats.audioSampleRate / 1e3).toFixed(1)} kHz` : ""} &bull; ${escapeHtml(formatBitrate(stats.audioBitrate))}</div>
+
+            <div style="color:rgba(255,255,255,0.52);">Drops / Sync</div>
+            <div>VO: ${stats.droppedFrames ?? 0} &bull; Dec: ${stats.decoderDroppedFrames ?? 0} &bull; Mistimed: ${stats.mistimedFrames ?? 0} &bull; A/V: ${escapeHtml(avsync)}</div>
+
+            <div style="color:rgba(255,255,255,0.52);">Shaders</div>
+            <div style="display:flex;align-items:center;min-width:0;" title="${escapeHtml((stats.activeShaders || []).join(", ") + (shaderStatus ? ` \u2014 ${shaderStatus.detail}` : ""))}"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(shaderLabel)}</span>${shaderBadgeHtml}</div>
+
+            <div style="color:rgba(255,255,255,0.52);">Cache</div>
+            <div>${escapeHtml(cacheSec)} &bull; ${escapeHtml(cacheRate)}${escapeHtml(peersInfo)}${stats.pausedForCache ? ' <span style="color:#fbbf24;">(Buffering)</span>' : ""}</div>
+        </div>
+
+        <div style="margin-top:8px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span style="font-size:0.7rem;color:rgba(255,255,255,0.48);">Cache I/O</span>
+            ${buildSparklineSvg(speedHistory)}
+        </div>
+    `;
+  }
+  async function pollOnce() {
+    if (!statsVisible || !isPlayerRoute4()) {
+      toggleStatsOverlay(false);
+      return;
+    }
+    const id = "st_" + Math.random().toString(36).substring(2, 9);
+    const stats = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingStatsRequests.delete(id);
+        resolve(null);
+      }, 1200);
+      pendingStatsRequests.set(id, (s) => {
+        clearTimeout(timer);
+        resolve(s);
+      });
+      postEnhancedMessage("getPlaybackStats", { id });
+    });
+    if (!stats || !statsVisible) return;
+    lastStats = stats;
+    const path = stats.path || "";
+    const match = path.match(/^(https?:\/\/127\.0\.0\.1:11470\/[^/]+\/\d+)/);
+    if (match) {
+      try {
+        const ctrl = new AbortController();
+        const abortId = setTimeout(() => ctrl.abort(), 700);
+        const res = await fetch(`${match[1]}/stats.json`, { signal: ctrl.signal });
+        clearTimeout(abortId);
+        if (res.ok) {
+          lastServerStats = await res.json();
+        }
+      } catch (_) {
+        lastServerStats = null;
+      }
+    } else {
+      lastServerStats = null;
+    }
+    const rateVal = Number(lastServerStats?.downloadSpeed ?? stats.cacheSpeed ?? 0);
+    if (Number.isFinite(rateVal) && rateVal >= 0) {
+      speedHistory.push(rateVal);
+      if (speedHistory.length > MAX_SPEED_SAMPLES) {
+        speedHistory.shift();
+      }
+    }
+    renderHud(stats);
+  }
+  function ensureHudElement() {
+    if (!hudEl) {
+      hudEl = document.createElement("div");
+      hudEl.id = "stremio-enhanced-stats-hud";
+      Object.assign(hudEl.style, {
+        position: "fixed",
+        top: "64px",
+        left: "20px",
+        width: "360px",
+        maxWidth: "calc(100vw - 40px)",
+        zIndex: "2147483100",
+        backgroundColor: "rgba(11, 11, 18, 0.86)",
+        border: "1px solid rgba(255, 255, 255, 0.14)",
+        borderRadius: "12px",
+        boxShadow: "0 14px 36px rgba(0, 0, 0, 0.65)",
+        backdropFilter: "blur(14px)",
+        color: "#f4f4f5",
+        padding: "12px 14px",
+        fontFamily: "ui-sans-serif, system-ui, -apple-system, sans-serif",
+        display: "none",
+        userSelect: "text"
+      });
+      hudEl.innerHTML = `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,0.09);">
+                <div style="font-weight:700;font-size:0.9rem;letter-spacing:0.01em;">Stats for Nerds <span style="font-weight:400;font-size:0.74rem;color:rgba(255,255,255,0.5);">[I]</span></div>
+                <div style="display:flex;align-items:center;gap:6px;">
+                    <button type="button" id="stremio-stats-shaders-btn"
+                        style="background:rgba(123,91,245,0.28);border:1px solid rgba(139,116,255,0.45);color:#e9e4ff;border-radius:6px;padding:3px 8px;font-size:0.74rem;font-weight:600;cursor:pointer;">Shaders</button>
+                    <button type="button" id="stremio-stats-copy-btn"
+                        style="background:rgba(255,255,255,0.09);border:1px solid rgba(255,255,255,0.12);color:#fff;border-radius:6px;padding:3px 8px;font-size:0.74rem;font-weight:600;cursor:pointer;">Copy</button>
+                    <button type="button" id="stremio-stats-close-btn"
+                        style="background:rgba(255,255,255,0.09);border:none;color:#fff;width:22px;height:22px;border-radius:999px;cursor:pointer;font-size:0.95rem;line-height:1;">&times;</button>
+                </div>
+            </div>
+            <div id="stremio-enhanced-stats-body" style="font-size:0.8rem;color:rgba(255,255,255,0.8);">Collecting playback telemetry...</div>
+        `;
+      hudEl.querySelector("#stremio-stats-shaders-btn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleShaderPopover();
+      });
+      hudEl.querySelector("#stremio-stats-copy-btn")?.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (!lastStats) return;
+        try {
+          await navigator.clipboard.writeText(formatPlainDiagnostics(lastStats));
+          modalManager.showToast("stats-copied", "Copied", "Playback telemetry copied to clipboard.", "success");
+        } catch (_) {
+        }
+      });
+      hudEl.querySelector("#stremio-stats-close-btn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleStatsOverlay(false);
+      });
+    }
+    const parent = document.querySelector('[class*="player-container"]') || document.body;
+    if (parent && hudEl.parentElement !== parent) {
+      parent.appendChild(hudEl);
+    }
+  }
+  function toggleStatsOverlay(force) {
+    const next = force !== void 0 ? force : !statsVisible;
+    if (next && !isPlayerRoute4()) return;
+    statsVisible = next;
+    if (pollTimer2) {
+      clearInterval(pollTimer2);
+      pollTimer2 = null;
+    }
+    if (!statsVisible) {
+      speedHistory.length = 0;
+      if (hudEl) hudEl.style.display = "none";
+      return;
+    }
+    ensureHudElement();
+    if (hudEl) hudEl.style.display = "block";
+    pollOnce();
+    pollTimer2 = setInterval(pollOnce, POLL_INTERVAL_MS);
+  }
+  function setupStatsOverlay() {
+    if (initialized4) return;
+    initialized4 = true;
+    window.__receivePlaybackStats = function(id, stats) {
+      const resolver = pendingStatsRequests.get(id);
+      if (resolver) {
+        pendingStatsRequests.delete(id);
+        resolver(stats);
+      }
+    };
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (!isPlayerRoute4() || isEditableTarget3(e.target)) return;
+        if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "i") {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleStatsOverlay();
+        }
+      },
+      true
+    );
+    const onRoute = () => {
+      if (!isPlayerRoute4() && statsVisible) {
+        toggleStatsOverlay(false);
+      }
+    };
+    window.addEventListener("hashchange", onRoute);
+    window.addEventListener("popstate", onRoute);
+  }
+
+  // src/navigation/keyboardNavFix.ts
+  var STYLE_ID = "stremio-enhanced-spatial-nav-fix";
+  var PATCH_POLL_INTERVAL_MS = 100;
+  var PATCH_TIMEOUT_MS = 15e3;
+  var initialized5 = false;
+  var patched = false;
+  function isCandidateVisibleForSpatialNav(el) {
+    if (!(el instanceof Element)) return false;
+    if (el.getClientRects().length === 0) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 && rect.height <= 0) return false;
+    const style = window.getComputedStyle(el);
+    if (style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0") {
+      return false;
+    }
+    return true;
+  }
+  function tryPatchSpatialNavigationSearch() {
+    if (patched) return true;
+    const proto = Element.prototype;
+    const orig = proto.spatialNavigationSearch;
+    if (typeof orig !== "function") return false;
+    if (orig.__isEnhancedPatched) {
+      patched = true;
+      return true;
+    }
+    const wrapped = function(dir, opts) {
+      if (opts && Array.isArray(opts.candidates)) {
+        const filtered = opts.candidates.filter(isCandidateVisibleForSpatialNav);
+        opts = { ...opts, candidates: filtered };
+      }
+      return orig.call(this, dir, opts);
+    };
+    wrapped.__isEnhancedPatched = true;
+    proto.spatialNavigationSearch = wrapped;
+    patched = true;
+    return true;
+  }
+  function injectSpatialNavStyle() {
+    if (document.getElementById(STYLE_ID)) return;
+    const style = document.createElement("style");
+    style.id = STYLE_ID;
+    style.textContent = `
+*, *::before, *::after {
+    --spatial-navigation-action: focus !important;
+}
+`;
+    (document.head || document.documentElement).appendChild(style);
+  }
+  function setupKeyboardNavigationFix() {
+    if (initialized5) return;
+    initialized5 = true;
+    injectSpatialNavStyle();
+    if (tryPatchSpatialNavigationSearch()) return;
+    const onReady = () => {
+      injectSpatialNavStyle();
+      tryPatchSpatialNavigationSearch();
+    };
+    window.addEventListener("DOMContentLoaded", onReady, { once: true });
+    window.addEventListener("load", onReady, { once: true });
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      injectSpatialNavStyle();
+      if (tryPatchSpatialNavigationSearch() || Date.now() - startedAt >= PATCH_TIMEOUT_MS) {
+        clearInterval(timer);
+      }
+    }, PATCH_POLL_INTERVAL_MS);
+  }
+
   // src/index.ts
   (function() {
     "use strict";
@@ -4162,6 +6198,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     window.__STREMIO_SHELL__ = true;
     console.log("[Enhanced] Stremio Enhanced initialized.");
     setupPermanentCore();
+    setupKeyboardNavigationFix();
     setupLogger();
     setupFetchInterceptor();
     setupEnhancedApi();
@@ -4170,12 +6207,17 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     setupTransparencyBridge();
     setupVideoBridge();
     setupThumbnailPreview();
+    setupShaderControls();
+    setupStatsOverlay();
+    setupChapterMarkers();
+    setupSettingsTransferHandlers();
     injectFallbackStyles();
     let currentData = {
       plugins: [],
       themes: [],
       activeTheme: null
     };
+    let lastAppliedThemeKey;
     function updateAllSubsystemData(data) {
       currentData = data;
       updateApiData(data);
@@ -4184,6 +6226,9 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       updateMarketplaceData(data);
       updateUpdateManagerData(data);
       updateThumbnailPreviewData(data);
+      updateShaderControlsData(data);
+      updateChapterMarkersData(data);
+      updateEnhancedSettingsData(data);
       if (data.serverStatus) {
         updateServerManagerData(data.serverStatus);
       }
@@ -4191,10 +6236,11 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     window.__receiveEnhancedData = function(data) {
       if (!data) return;
       updateAllSubsystemData(data);
-      if (currentData.activeTheme) {
-        applyThemeUI(currentData.activeTheme);
-      } else {
-        applyThemeUI("Default");
+      const nextTheme = currentData.activeTheme || "Default";
+      const activeThemeMissing = nextTheme !== "Default" && !document.getElementById("activeTheme");
+      if (nextTheme !== lastAppliedThemeKey || activeThemeMissing) {
+        lastAppliedThemeKey = nextTheme;
+        applyThemeUI(nextTheme);
       }
       loadEnabledPlugins();
       syncLocalStorage();
@@ -4211,7 +6257,10 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     if (window.__INITIAL_ENHANCED_DATA__) {
       updateAllSubsystemData(window.__INITIAL_ENHANCED_DATA__);
       if (currentData.activeTheme) {
+        lastAppliedThemeKey = currentData.activeTheme;
         applyThemeUI(currentData.activeTheme);
+      } else {
+        lastAppliedThemeKey = "Default";
       }
       syncLocalStorage();
     }
@@ -4243,16 +6292,10 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       loadEnabledPlugins();
       checkSettings();
     });
-    const hasInitialData = Boolean(window.__INITIAL_ENHANCED_DATA__);
-    if (!hasInitialData) {
-      postEnhancedMessage("getData");
-    }
+    postEnhancedMessage("getData");
     ensureBridgeVideo();
     checkSettings();
     setTimeout(() => {
-      if (hasInitialData) {
-        postEnhancedMessage("getData");
-      }
       checkServerJsUpdateAndSetup(false);
       checkClientUpdate(false);
     }, 1200);
