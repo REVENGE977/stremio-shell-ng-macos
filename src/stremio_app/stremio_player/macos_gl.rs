@@ -109,7 +109,6 @@ extern "C" {
         share: *mut libc::c_void,
         ctx: *mut *mut libc::c_void,
     ) -> i32;
-    fn CGLEnable(ctx: *mut libc::c_void, pname: u32) -> i32;
     fn CGLRetainPixelFormat(pix: *mut libc::c_void) -> *mut libc::c_void;
     fn CGLRetainContext(ctx: *mut libc::c_void) -> *mut libc::c_void;
     fn CGLLockContext(ctx: *mut libc::c_void) -> i32;
@@ -155,7 +154,6 @@ pub fn ensure_cgl_context() -> (*mut libc::c_void, *mut libc::c_void) {
     const KCGL_PFA_OPENGL_PROFILE: u32 = 99;
     const KCGL_OGLP_VERSION_3_2_CORE: u32 = 0x3200;
     const KCGL_CP_SWAP_INTERVAL: u32 = 222;
-    const KCGL_CE_MP_ENGINE: u32 = 313;
 
     const GL_VENDOR: u32 = 0x1F00;
     const GL_RENDERER: u32 = 0x1F01;
@@ -218,10 +216,6 @@ pub fn ensure_cgl_context() -> (*mut libc::c_void, *mut libc::c_void) {
                     || renderer_lower.contains("llvmpipe")
                 {
                     software_gl = true;
-                }
-
-                if !software_gl {
-                    let _ = CGLEnable(ctx, KCGL_CE_MP_ENGINE);
                 }
 
                 println!(
@@ -400,7 +394,9 @@ unsafe extern "C" fn handle_main_thread_update(_ctx: *mut libc::c_void) {
     CGLUnlockContext(cgl_ctx);
 
     if should_draw {
-        if !LAYER_VISIBLE_WANTED.swap(true, Ordering::AcqRel) {
+        LAYER_VISIBLE_WANTED.store(true, Ordering::Release);
+        let is_hidden: BOOL = msg_send![layer, isHidden];
+        if is_hidden == YES {
             let _: () = msg_send![layer, setHidden: NO];
             sync_window_hierarchy_on_main(false);
         }

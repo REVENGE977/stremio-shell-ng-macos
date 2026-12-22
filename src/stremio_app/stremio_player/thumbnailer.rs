@@ -499,6 +499,7 @@ fn run_thumbnail_loop(
     let mut preview_size = initial_preview_size.clamp(MIN_THUMB_MAX_WIDTH, MAX_THUMB_MAX_WIDTH);
     let mut engine: Option<ThumbnailEngine> = None;
     let mut current_url: Option<String> = None;
+    let mut source_loaded = false;
     let mut file_ready = false;
     let mut load_failed = false;
     let mut load_started_at: Option<Instant> = None;
@@ -525,6 +526,7 @@ fn run_thumbnail_loop(
                     if enabled != next_enabled {
                         enabled = next_enabled;
                         if !enabled {
+                            source_loaded = false;
                             pending_request = None;
                             in_flight = None;
                             file_ready = false;
@@ -540,32 +542,37 @@ fn run_thumbnail_loop(
                                 drop(eng);
                             }
                         } else if let Some(ref url) = current_url {
-                            // Re-warm current stream when toggled back on.
-                            if engine.is_none() {
-                                match ThumbnailEngine::create(wake_tx.clone()) {
-                                    Ok(e) => engine = Some(e),
-                                    Err(err) => {
-                                        eprintln!("[ThumbFast] {err}");
-                                        load_failed = true;
-                                        continue;
+                            // Re-warm non-EngineFS streams eagerly; keep loopback torrent streams lazy.
+                            if is_precacheable_url(url) {
+                                if engine.is_none() {
+                                    match ThumbnailEngine::create(wake_tx.clone()) {
+                                        Ok(e) => engine = Some(e),
+                                        Err(err) => {
+                                            eprintln!("[ThumbFast] {err}");
+                                            load_failed = true;
+                                            continue;
+                                        }
                                     }
                                 }
-                            }
-                            if let Some(ref eng) = engine {
-                                file_ready = false;
-                                load_failed = false;
-                                load_started_at = Some(Instant::now());
-                                duration = None;
-                                in_flight = None;
-                                precache_queue.clear();
-                                precache_not_before = None;
-                                precache_consecutive_failures = 0;
-                                if let Err(err) =
-                                    eng.mpv.command("loadfile", &[url.as_str(), "replace"])
-                                {
-                                    eprintln!("[ThumbFast] loadfile failed: {err:?}");
-                                    load_failed = true;
+                                if let Some(ref eng) = engine {
+                                    source_loaded = true;
+                                    file_ready = false;
+                                    load_failed = false;
+                                    load_started_at = Some(Instant::now());
+                                    duration = None;
+                                    in_flight = None;
+                                    precache_queue.clear();
+                                    precache_not_before = None;
+                                    precache_consecutive_failures = 0;
+                                    if let Err(err) =
+                                        eng.mpv.command("loadfile", &[url.as_str(), "replace"])
+                                    {
+                                        eprintln!("[ThumbFast] loadfile failed: {err:?}");
+                                        load_failed = true;
+                                    }
                                 }
+                            } else {
+                                source_loaded = false;
                             }
                         }
                     }
@@ -622,6 +629,7 @@ fn run_thumbnail_loop(
                         continue;
                     }
                     current_url = maybe_url.clone();
+                    source_loaded = false;
                     file_ready = false;
                     load_failed = false;
                     load_started_at = None;
@@ -639,7 +647,7 @@ fn run_thumbnail_loop(
                                 let _ = eng.mpv.command("stop", &[]);
                             }
                         }
-                        Some(url) if enabled => {
+                        Some(url) if enabled && is_precacheable_url(&url) => {
                             if engine.is_none() {
                                 match ThumbnailEngine::create(wake_tx.clone()) {
                                     Ok(e) => engine = Some(e),
@@ -651,6 +659,7 @@ fn run_thumbnail_loop(
                                 }
                             }
                             if let Some(ref eng) = engine {
+                                source_loaded = true;
                                 load_started_at = Some(Instant::now());
                                 if let Err(err) =
                                     eng.mpv.command("loadfile", &[url.as_str(), "replace"])
@@ -670,6 +679,31 @@ fn run_thumbnail_loop(
                     if !enabled || current_url.is_none() || !time_sec.is_finite() || time_sec < 0.0
                     {
                         continue;
+                    }
+                    if !source_loaded && !load_failed {
+                        if let Some(url) = current_url.clone() {
+                            if engine.is_none() {
+                                match ThumbnailEngine::create(wake_tx.clone()) {
+                                    Ok(e) => engine = Some(e),
+                                    Err(err) => {
+                                        eprintln!("[ThumbFast] {err}");
+                                        load_failed = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(ref eng) = engine {
+                                source_loaded = true;
+                                load_started_at = Some(Instant::now());
+                                if let Err(err) =
+                                    eng.mpv.command("loadfile", &[url.as_str(), "replace"])
+                                {
+                                    eprintln!("[ThumbFast] loadfile failed: {err:?}");
+                                    load_failed = true;
+                                    continue;
+                                }
+                            }
+                        }
                     }
                     let clamped_width = max_width.clamp(MIN_THUMB_MAX_WIDTH, MAX_THUMB_MAX_WIDTH);
                     pending_request = Some((time_sec, clamped_width));

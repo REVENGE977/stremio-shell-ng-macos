@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
     thread,
@@ -38,12 +38,80 @@ pub struct IpcContext {
     pub discord_rpc: DiscordRpc,
 }
 
+enum MpvAuxRequest {
+    GetChapters,
+    GetPlaybackStats {
+        id: String,
+    },
+    ApplyInstalledShaders {
+        id: String,
+        preset: String,
+        paths: Vec<PathBuf>,
+    },
+}
+
 /// Spawns the background thread that receives JSON messages posted from WKWebView.
 pub fn spawn_ipc_listener(ipc_in_rx: flume::Receiver<String>, ctx: IpcContext) {
+    let (mpv_aux_tx, mpv_aux_rx) = flume::bounded::<MpvAuxRequest>(32);
+    let aux_proxy = ctx.proxy.clone();
+    let aux_mpv = ctx.player_mpv.clone();
+    let aux_enhanced = ctx.enhanced.clone();
+    thread::Builder::new()
+        .name("mpv-aux".to_string())
+        .spawn(move || {
+            while let Ok(req) = mpv_aux_rx.recv() {
+                match req {
+                    MpvAuxRequest::GetChapters => {
+                        let chapters = aux_mpv
+                            .as_ref()
+                            .map(|mpv| get_chapters(mpv))
+                            .unwrap_or_default();
+                        if let Ok(json) = serde_json::to_string(&chapters) {
+                            let js = format!(
+                                "window.__receiveChapters && window.__receiveChapters({json});"
+                            );
+                            aux_proxy.send_event(UserEvent::ExecuteScript(js)).ok();
+                        }
+                    }
+                    MpvAuxRequest::GetPlaybackStats { id } => {
+                        if let Some(ref mpv) = aux_mpv {
+                            let stats = get_playback_stats(mpv);
+                            if let (Ok(id_json), Ok(stats_json)) =
+                                (serde_json::to_string(&id), serde_json::to_string(&stats))
+                            {
+                                let js = format!(
+                                    "window.__receivePlaybackStats && window.__receivePlaybackStats({id_json}, {stats_json});"
+                                );
+                                aux_proxy.send_event(UserEvent::ExecuteScript(js)).ok();
+                            }
+                        }
+                    }
+                    MpvAuxRequest::ApplyInstalledShaders { id, preset, paths } => {
+                        if let Some(ref mpv) = aux_mpv {
+                            set_glsl_shaders(mpv, &paths);
+                        }
+                        let mut mgr = aux_enhanced.lock().unwrap();
+                        mgr.set_shader_preset(&preset);
+
+                        let id_json =
+                            serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_string());
+                        let preset_json = serde_json::to_string(&preset)
+                            .unwrap_or_else(|_| "\"off\"".to_string());
+                        let js = format!(
+                            "window.__receiveShaderPresetResult && window.__receiveShaderPresetResult({id_json}, true, {preset_json}, null);"
+                        );
+                        aux_proxy.send_event(UserEvent::ExecuteScript(js)).ok();
+                        push_enhanced_data(&mgr, &aux_proxy);
+                    }
+                }
+            }
+        })
+        .expect("failed to start mpv-aux worker");
+
     thread::spawn(move || {
         while let Ok(raw) = ipc_in_rx.recv() {
             if let Ok(action) = serde_json::from_str::<EnhancedAction>(&raw) {
-                handle_enhanced_action(action, &ctx);
+                handle_enhanced_action(action, &ctx, &mpv_aux_tx);
                 continue;
             }
 
@@ -84,7 +152,11 @@ fn push_theme_css(css: Option<&str>, proxy: &EventLoopProxy<UserEvent>) {
         .ok();
 }
 
-fn handle_enhanced_action(action: EnhancedAction, ctx: &IpcContext) {
+fn handle_enhanced_action(
+    action: EnhancedAction,
+    ctx: &IpcContext,
+    mpv_aux_tx: &flume::Sender<MpvAuxRequest>,
+) {
     match action {
         EnhancedAction::GetData => {
             let mut mgr = ctx.enhanced.lock().unwrap();
@@ -402,20 +474,22 @@ fn handle_enhanced_action(action: EnhancedAction, ctx: &IpcContext) {
 
             if is_off_or_installed {
                 let paths = shaders::resolve_preset_paths(&shaders_dir, &preset);
-                if let Some(ref mpv) = ctx.player_mpv {
-                    set_glsl_shaders(mpv, &paths);
+                if let Err(err) = mpv_aux_tx.try_send(MpvAuxRequest::ApplyInstalledShaders {
+                    id: id.clone(),
+                    preset: preset.clone(),
+                    paths,
+                }) {
+                    eprintln!("[Shaders] Failed to queue shader preset {preset}: {err}");
+                    let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_string());
+                    let preset_json =
+                        serde_json::to_string(&preset).unwrap_or_else(|_| "\"off\"".to_string());
+                    let err_json = serde_json::to_string("Player is busy; please try again.")
+                        .unwrap_or_else(|_| "\"Busy\"".to_string());
+                    let js = format!(
+                        "window.__receiveShaderPresetResult && window.__receiveShaderPresetResult({id_json}, false, {preset_json}, {err_json});"
+                    );
+                    ctx.proxy.send_event(UserEvent::ExecuteScript(js)).ok();
                 }
-                let mut mgr = ctx.enhanced.lock().unwrap();
-                mgr.set_shader_preset(&preset);
-
-                let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "\"\"".to_string());
-                let preset_json =
-                    serde_json::to_string(&preset).unwrap_or_else(|_| "\"off\"".to_string());
-                let js = format!(
-                    "window.__receiveShaderPresetResult && window.__receiveShaderPresetResult({id_json}, true, {preset_json}, null);"
-                );
-                ctx.proxy.send_event(UserEvent::ExecuteScript(js)).ok();
-                push_enhanced_data(&mgr, &ctx.proxy);
             } else {
                 let proxy = ctx.proxy.clone();
                 let mpv = ctx.player_mpv.clone();
@@ -453,33 +527,37 @@ fn handle_enhanced_action(action: EnhancedAction, ctx: &IpcContext) {
             }
         }
         EnhancedAction::GetPlaybackStats { id } => {
-            if let Some(ref mpv) = ctx.player_mpv {
-                let stats = get_playback_stats(mpv);
-                if let (Ok(id_json), Ok(stats_json)) =
-                    (serde_json::to_string(&id), serde_json::to_string(&stats))
-                {
-                    let js = format!(
-                        "window.__receivePlaybackStats && window.__receivePlaybackStats({id_json}, {stats_json});"
-                    );
-                    ctx.proxy.send_event(UserEvent::ExecuteScript(js)).ok();
-                }
-            }
+            let _ = mpv_aux_tx.try_send(MpvAuxRequest::GetPlaybackStats { id });
         }
         EnhancedAction::GetChapters => {
-            let chapters = ctx
-                .player_mpv
-                .as_ref()
-                .map(|mpv| get_chapters(mpv))
-                .unwrap_or_default();
-            if let Ok(json) = serde_json::to_string(&chapters) {
-                let js = format!("window.__receiveChapters && window.__receiveChapters({json});");
-                ctx.proxy.send_event(UserEvent::ExecuteScript(js)).ok();
-            }
+            let _ = mpv_aux_tx.try_send(MpvAuxRequest::GetChapters);
         }
         EnhancedAction::SetChapterMarkers { enabled } => {
             let mut mgr = ctx.enhanced.lock().unwrap();
             mgr.set_chapter_markers(enabled);
             push_enhanced_data(&mgr, &ctx.proxy);
+        }
+        EnhancedAction::SetMpvConfigLocation { path } => {
+            let mut mgr = ctx.enhanced.lock().unwrap();
+            mgr.set_mpv_config_location(&path);
+            push_enhanced_data(&mgr, &ctx.proxy);
+        }
+        EnhancedAction::BrowseMpvConfigFile => {
+            let enhanced = ctx.enhanced.clone();
+            let proxy = ctx.proxy.clone();
+            thread::spawn(move || {
+                let script = r#"POSIX path of (choose file with prompt "Choose MPV Configuration File")"#;
+                if let Ok(o) = Command::new("osascript").args(["-e", script]).output() {
+                    if o.status.success() {
+                        let raw_path = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if !raw_path.is_empty() {
+                            let mut mgr = enhanced.lock().unwrap();
+                            mgr.set_mpv_config_location(&raw_path);
+                            push_enhanced_data(&mgr, &proxy);
+                        }
+                    }
+                }
+            });
         }
         EnhancedAction::ToggleDevtools => {
             ctx.proxy.send_event(UserEvent::ToggleDevtools).ok();

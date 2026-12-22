@@ -528,12 +528,7 @@ pub fn run_macos(
     player.init(mpv_layer_ptr);
     let mpv_handle = player.mpv.clone();
 
-    let (
-        initial_thumb_enabled,
-        initial_thumb_precache,
-        initial_thumb_size,
-        initial_shader_paths,
-    ) = {
+    let (initial_thumb_enabled, initial_thumb_precache, initial_thumb_size, initial_shader_paths) = {
         let mgr = enhanced.lock().unwrap();
         let shader_paths = if mgr.settings.shader_preset != "off" {
             shaders::resolve_preset_paths(&mgr.shaders_dir, &mgr.settings.shader_preset)
@@ -577,46 +572,69 @@ pub fn run_macos(
     );
     let active_stream_url: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
+    let (chapter_tx, chapter_rx) = flume::bounded::<()>(1);
+    let mpv_for_chapters = mpv_handle.clone();
+    let proxy_for_chapters = proxy.clone();
+    thread::Builder::new()
+        .name("chapter-loader".to_string())
+        .spawn(move || {
+            while chapter_rx.recv().is_ok() {
+                if let Some(ref mpv) = mpv_for_chapters {
+                    let chapters = get_chapters(mpv);
+                    if let Ok(json) = serde_json::to_string(&chapters) {
+                        let script = format!(
+                            "window.__receiveChapters && window.__receiveChapters({json});"
+                        );
+                        proxy_for_chapters
+                            .send_event(UserEvent::ExecuteScript(script))
+                            .ok();
+                    }
+                }
+            }
+        })
+        .expect("failed to start chapter loader");
+
     let web_out_player = web_out_tx.clone();
     let thumbnail_tx_player = thumbnail_tx.clone();
     let active_stream_url_player = active_stream_url.clone();
-    let mpv_for_player = mpv_handle.clone();
     let proxy_for_player = proxy.clone();
     thread::spawn(move || {
         while let Ok(msg) = player_rx.recv() {
-            if msg.contains("mpv-event-video-ready") {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
-                    let is_ready = v
-                        .get("args")
-                        .and_then(|a| a.get(1))
-                        .and_then(|p| p.get("ready"))
-                        .and_then(|r| r.as_bool())
-                        .unwrap_or(false);
-                    if is_ready {
-                        let url = active_stream_url_player.lock().unwrap().clone();
-                        let _ = thumbnail_tx_player.send(ThumbnailCmd::SetSource(url));
-                        if let Some(ref mpv) = mpv_for_player {
-                            let chapters = get_chapters(mpv);
-                            if let Ok(json) = serde_json::to_string(&chapters) {
-                                let script = format!(
-                                    "window.__receiveChapters && window.__receiveChapters({json});"
-                                );
-                                proxy_for_player
-                                    .send_event(UserEvent::ExecuteScript(script))
-                                    .ok();
-                            }
-                        }
-                    }
-                }
+            let ready_transition = if msg.contains("mpv-event-video-ready") {
+                serde_json::from_str::<serde_json::Value>(&msg)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("args")
+                            .and_then(|a| a.get(1))
+                            .and_then(|p| p.get("ready"))
+                            .and_then(|r| r.as_bool())
+                    })
+                    .filter(|&is_ready| is_ready)
+                    .map(|_| true)
             } else if msg.contains("mpv-event-ended") {
-                let _ = thumbnail_tx_player.send(ThumbnailCmd::SetSource(None));
-                proxy_for_player
-                    .send_event(UserEvent::ExecuteScript(
-                        "window.__receiveChapters && window.__receiveChapters([]);".to_string(),
-                    ))
-                    .ok();
-            }
+                Some(false)
+            } else {
+                None
+            };
+
             web_out_player.send(msg).ok();
+
+            match ready_transition {
+                Some(true) => {
+                    let url = active_stream_url_player.lock().unwrap().clone();
+                    let _ = thumbnail_tx_player.send(ThumbnailCmd::SetSource(url));
+                    let _ = chapter_tx.try_send(());
+                }
+                Some(false) => {
+                    let _ = thumbnail_tx_player.send(ThumbnailCmd::SetSource(None));
+                    proxy_for_player
+                        .send_event(UserEvent::ExecuteScript(
+                            "window.__receiveChapters && window.__receiveChapters([]);".to_string(),
+                        ))
+                        .ok();
+                }
+                None => {}
+            }
         }
     });
 

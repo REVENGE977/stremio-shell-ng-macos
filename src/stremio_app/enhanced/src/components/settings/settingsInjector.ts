@@ -19,6 +19,10 @@ import {
     isDiscordRpcEnabled,
     syncDiscordRpcToggle,
     setDiscordRpc,
+    getMpvConfigLocation,
+    syncMpvConfigLocationInput,
+    setMpvConfigLocation,
+    browseMpvConfigFile,
     exportEnhancedSetup,
     importEnhancedSetup
 } from '../../settings/enhancedSettings';
@@ -635,6 +639,57 @@ function buildSettingsPage(): Promise<void> {
             statsOption.appendChild(statsHeading);
             playerCategory.appendChild(statsOption);
 
+            // Custom MPV config path
+            const mpvConfigOption = document.createElement('div');
+            mpvConfigOption.id = 'mpvConfigLocationRow';
+            mpvConfigOption.className = 'enhanced-option';
+
+            const mpvConfigHeading = document.createElement('div');
+            mpvConfigHeading.className = 'enhanced-option-heading';
+            const mpvConfigLabel = document.createElement('div');
+            mpvConfigLabel.className = 'enhanced-option-label';
+            mpvConfigLabel.textContent = 'Custom MPV config';
+            const mpvConfigDesc = document.createElement('div');
+            mpvConfigDesc.className = 'enhanced-option-description';
+            mpvConfigDesc.textContent = 'Path to custom mpv.conf file (takes effect after restarting the application).';
+            mpvConfigHeading.appendChild(mpvConfigLabel);
+            mpvConfigHeading.appendChild(mpvConfigDesc);
+
+            const mpvConfigInputGroup = document.createElement('div');
+            mpvConfigInputGroup.className = 'enhanced-option-input-group';
+
+            const mpvConfigInput = document.createElement('input');
+            mpvConfigInput.id = 'mpvConfigLocationInput';
+            mpvConfigInput.type = 'text';
+            mpvConfigInput.className = 'enhanced-text-input';
+            mpvConfigInput.placeholder = '~/.config/mpv/mpv.conf';
+            mpvConfigInput.spellcheck = false;
+            mpvConfigInput.autocomplete = 'off';
+            mpvConfigInput.value = getMpvConfigLocation();
+
+            const commitMpvConfigPath = () => {
+                setMpvConfigLocation(mpvConfigInput.value);
+            };
+            mpvConfigInput.addEventListener('change', commitMpvConfigPath);
+            mpvConfigInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitMpvConfigPath();
+                    mpvConfigInput.blur();
+                }
+            });
+
+            const mpvConfigBrowseBtn = createOptionButton('mpvConfigLocationBrowseBtn', 'Browse');
+            mpvConfigBrowseBtn.onclick = () => {
+                browseMpvConfigFile();
+            };
+
+            mpvConfigInputGroup.appendChild(mpvConfigInput);
+            mpvConfigInputGroup.appendChild(mpvConfigBrowseBtn);
+            mpvConfigOption.appendChild(mpvConfigHeading);
+            mpvConfigOption.appendChild(mpvConfigInputGroup);
+            playerCategory.appendChild(mpvConfigOption);
+
             // Upscaling & GLSL Shaders subsection
             playerCategory.appendChild(createPlayerSubsection('Upscaling & GLSL Shaders'));
             const openShadersBtn = createOptionButton('openshadersfolderBtn', 'Open Shaders Folder');
@@ -875,6 +930,7 @@ function buildSettingsPage(): Promise<void> {
             syncThumbnailPreviewSizeSelect();
             syncChapterMarkersToggle();
             syncShaderSettingsUI();
+            syncMpvConfigLocationInput();
             syncDiscordRpcToggle();
 
             updateRoute();

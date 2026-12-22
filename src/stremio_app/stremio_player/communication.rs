@@ -63,18 +63,25 @@ impl PlayerEnded {
             _ => "other".to_string(),
         }
     }
-    pub fn from_end_reason(data: EndFileReason) -> Self {
+    pub fn from_end_reason_with_error(data: EndFileReason, error_message: Option<String>) -> Self {
         Self {
             reason: Self::string_from_end_reason(data),
             error: if data == mpv_end_file_reason::Error {
+                let message = error_message
+                    .map(|msg| msg.trim().to_string())
+                    .filter(|msg| !msg.is_empty())
+                    .unwrap_or_else(|| "Unknown error".to_string());
                 Some(PlayerEndedError {
-                    message: "Unknown error".to_string(),
+                    message,
                     critical: false,
                 })
             } else {
                 None
             },
         }
+    }
+    pub fn from_end_reason(data: EndFileReason) -> Self {
+        Self::from_end_reason_with_error(data, None)
     }
 }
 
@@ -292,6 +299,13 @@ impl CmdVal {
             Self::SubAdd(_, _, _) | Self::SubRemove(_) | Self::Seek(_, _) => None,
         }
     }
+
+    pub fn loadfile_url(&self) -> Option<&str> {
+        match self {
+            Self::Loadfile(url) | Self::LoadfileAt(url, _) => Some(url.as_str()),
+            Self::Stop | Self::SubAdd(_, _, _) | Self::SubRemove(_) | Self::Seek(_, _) => None,
+        }
+    }
 }
 impl TryFrom<Vec<serde_json::Value>> for CmdVal {
     type Error = String;
@@ -313,10 +327,20 @@ impl TryFrom<Vec<serde_json::Value>> for CmdVal {
             [name, url, mode] if name == "loadfile" && mode == "replace" => {
                 Ok(Self::Loadfile(url.clone()))
             }
+            [name, url, mode, opts]
+                if name == "loadfile" && mode == "replace" && opts.is_empty() =>
+            {
+                Ok(Self::Loadfile(url.clone()))
+            }
             [name, url, mode, start]
                 if name == "loadfile" && mode == "replace" && is_safe_start_option(start) =>
             {
                 Ok(Self::LoadfileAt(url.clone(), start.clone()))
+            }
+            [name, url, mode, index, opts]
+                if name == "loadfile" && mode == "replace" && index == "-1" && opts.is_empty() =>
+            {
+                Ok(Self::Loadfile(url.clone()))
             }
             [name, url, mode, index, start]
                 if name == "loadfile"

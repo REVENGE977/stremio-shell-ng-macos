@@ -105,6 +105,8 @@ pub struct Settings {
     pub shader_preset: String,
     #[serde(default = "default_true", alias = "chapter_markers")]
     pub chapter_markers: bool,
+    #[serde(default, alias = "mpv_config_location")]
+    pub mpv_config_location: String,
 }
 
 impl Default for Settings {
@@ -118,6 +120,7 @@ impl Default for Settings {
             discord_rpc: true,
             shader_preset: default_shader_preset(),
             chapter_markers: true,
+            mpv_config_location: String::new(),
         }
     }
 }
@@ -228,6 +231,10 @@ pub enum EnhancedAction {
     SetChapterMarkers {
         enabled: bool,
     },
+    SetMpvConfigLocation {
+        path: String,
+    },
+    BrowseMpvConfigFile,
     ToggleDevtools,
     ReloadWebview {
         #[serde(default)]
@@ -280,6 +287,30 @@ pub struct EnhancedUiData {
     pub shader_preset: String,
     pub shader_presets: Vec<shaders::ShaderPresetUiData>,
     pub chapter_markers: bool,
+    pub mpv_config_location: String,
+}
+
+pub fn expand_mpv_config_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return dirs::home_dir();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return Some(home.join(rest));
+        }
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+pub fn load_mpv_config_location() -> Option<PathBuf> {
+    let settings_path = base_dir().join("settings.json");
+    let raw = fs::read_to_string(&settings_path).ok()?;
+    let settings: Settings = serde_json::from_str(&raw).ok()?;
+    expand_mpv_config_path(&settings.mpv_config_location)
 }
 
 pub fn base_dir() -> PathBuf {
@@ -426,6 +457,12 @@ impl EnhancedManager {
     /// Enable or disable chapter markers on the player seek bar.
     pub fn set_chapter_markers(&mut self, enabled: bool) {
         self.settings.chapter_markers = enabled;
+        self.save_settings();
+    }
+
+    /// Persist custom mpv.conf file path.
+    pub fn set_mpv_config_location(&mut self, path: &str) {
+        self.settings.mpv_config_location = path.trim().to_string();
         self.save_settings();
     }
 
@@ -708,6 +745,7 @@ impl EnhancedManager {
             shader_preset: self.settings.shader_preset.clone(),
             shader_presets: shaders::ui_presets(&self.shaders_dir),
             chapter_markers: self.settings.chapter_markers,
+            mpv_config_location: self.settings.mpv_config_location.clone(),
         }
     }
 
@@ -957,8 +995,12 @@ static HTTP_CLIENT: once_cell::sync::Lazy<reqwest::blocking::Client> =
             .expect("Failed to build shared HTTP client")
     });
 
+const MAX_HTTP_GET_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Helper to fetch URL content synchronously bypassing CORS via reqwest.
 pub fn http_get(url: &str) -> Result<(u16, String), String> {
+    use std::io::Read;
+
     let parsed = Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
         return Err("Only HTTP(S) URLs with a valid host are allowed".to_string());
@@ -971,7 +1013,11 @@ pub fn http_get(url: &str) -> Result<(u16, String), String> {
         .map_err(|e| e.to_string())?;
 
     let status = res.status().as_u16();
-    let body = res.text().unwrap_or_default();
+    let mut bytes = Vec::new();
+    res.take(MAX_HTTP_GET_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let body = String::from_utf8_lossy(&bytes).into_owned();
     Ok((status, body))
 }
 
@@ -1155,6 +1201,7 @@ mod tests {
                 discord_rpc: false,
                 shader_preset: "off".to_string(),
                 chapter_markers: true,
+                mpv_config_location: "/Users/test/.config/mpv/mpv.conf".to_string(),
             },
             plugins: vec![
                 Plugin {
@@ -1216,6 +1263,10 @@ mod tests {
         assert_eq!(mgr.settings.thumbnail_preview_size, 320);
         assert!(!mgr.settings.discord_rpc);
         assert_eq!(mgr.settings.active_theme.as_deref(), Some("amoled.theme.css"));
+        assert_eq!(
+            mgr.settings.mpv_config_location,
+            "/Users/test/.config/mpv/mpv.conf"
+        );
         assert_eq!(mgr.settings.enabled_plugins.get("alpha.plugin.js"), Some(&true));
         assert_eq!(mgr.settings.enabled_plugins.get("beta.plugin.js"), Some(&false));
 
@@ -1262,5 +1313,28 @@ mod tests {
         assert!(http_get("file:///etc/hosts").is_err());
         assert!(http_get("javascript:alert(1)").is_err());
         assert!(http_get("not-a-url").is_err());
+    }
+
+    #[test]
+    fn test_mpv_config_actions_and_path_expansion() {
+        let set_action: EnhancedAction = serde_json::from_str(
+            r#"{"action":"setMpvConfigLocation","path":"/Users/test/.config/mpv/mpv.conf"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            set_action,
+            EnhancedAction::SetMpvConfigLocation { path } if path == "/Users/test/.config/mpv/mpv.conf"
+        ));
+
+        let browse_action: EnhancedAction =
+            serde_json::from_str(r#"{"action":"browseMpvConfigFile"}"#).unwrap();
+        assert!(matches!(browse_action, EnhancedAction::BrowseMpvConfigFile));
+
+        assert_eq!(expand_mpv_config_path(""), None);
+        assert_eq!(expand_mpv_config_path("   "), None);
+        assert_eq!(
+            expand_mpv_config_path("  /tmp/mpv.conf  "),
+            Some(PathBuf::from("/tmp/mpv.conf"))
+        );
     }
 }

@@ -435,11 +435,22 @@
         }
       }
       const url = typeof resource === "string" ? resource : resource?.url;
-      const isGet = !init || !init.method || init.method.toUpperCase() === "GET";
-      const isHttp = url && (url.startsWith("http://") || url.startsWith("https://"));
+      const method = init?.method || (typeof Request !== "undefined" && resource instanceof Request ? resource.method : "GET");
+      const isGet = String(method).toUpperCase() === "GET";
+      const isHttp = Boolean(url && (url.startsWith("http://") || url.startsWith("https://")));
+      const isLoopback = Boolean(
+        isHttp && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(url)
+      );
+      const isManualRedirect = cleanInit?.redirect === "manual" || typeof Request !== "undefined" && resource instanceof Request && resource.redirect === "manual";
+      const isMediaUrl = Boolean(
+        isHttp && /\.(mp4|mkv|m3u8|m3u|ts|webm|avi|mov)(\?|#|$)/i.test(url)
+      );
+      const allowProxyFallback = Boolean(
+        isHttp && isGet && !isLoopback && !isManualRedirect && !isMediaUrl
+      );
       try {
         const res = await originalFetch(resource, cleanInit);
-        if (isHttp && isGet && (res.status >= 300 && res.status < 400 || res.status === 403)) {
+        if (allowProxyFallback && (res.status >= 300 && res.status < 400 || res.status === 403)) {
           console.log(`[Enhanced Fetch] Direct fetch returned status ${res.status} for ${url}, trying Rust proxy fallback...`);
           try {
             const { status, bodyText } = await rustFetch(url);
@@ -454,10 +465,11 @@
         }
         return res;
       } catch (fetchErr) {
-        if (fetchErr?.name === "AbortError" || init?.signal?.aborted) {
+        const isAborted = fetchErr?.name === "AbortError" || Boolean(cleanInit?.signal?.aborted) || Boolean(typeof Request !== "undefined" && resource instanceof Request && resource.signal?.aborted);
+        if (isAborted) {
           throw fetchErr;
         }
-        if (isHttp && isGet) {
+        if (allowProxyFallback) {
           console.log(`[Enhanced Fetch] Direct fetch failed for ${url}, trying Rust proxy fallback... (${fetchErr?.message || fetchErr})`);
           try {
             const { status, bodyText } = await rustFetch(url);
@@ -3651,6 +3663,29 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     font-size: 1rem;
 }
 .enhanced-option-content { flex: none; display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
+.enhanced-option-input-group {
+    flex: 0 1 24rem;
+    min-width: 14rem;
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+}
+.enhanced-text-input {
+    flex: 1;
+    min-width: 0;
+    height: 2.4rem;
+    padding: 0 0.85rem;
+    border-radius: 0.45rem;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--foreground-color-primary, var(--primary-foreground-color, #fff));
+    font-size: 0.9rem;
+    outline: none;
+    box-sizing: border-box;
+}
+.enhanced-text-input:focus {
+    border-color: var(--accent-color, var(--primary-accent-color, #7b5bf5));
+}
 
 .enhanced-option-content .button,
 .enhanced-button {
@@ -4904,11 +4939,28 @@ Please place server.js in the folder or start Stremio Service. Would you like to
 
   // src/settings/enhancedSettings.ts
   var discordRpcEnabled = true;
+  var mpvConfigLocation = "";
   var handlersInitialized = false;
   var pendingExports = /* @__PURE__ */ new Map();
   var pendingImports = /* @__PURE__ */ new Map();
   function isDiscordRpcEnabled() {
     return discordRpcEnabled;
+  }
+  function getMpvConfigLocation() {
+    return mpvConfigLocation;
+  }
+  function syncMpvConfigLocationInput() {
+    const input = document.getElementById("mpvConfigLocationInput");
+    if (input && document.activeElement !== input) {
+      input.value = mpvConfigLocation;
+    }
+  }
+  function setMpvConfigLocation(path) {
+    mpvConfigLocation = path.trim();
+    postEnhancedMessage("setMpvConfigLocation", { path: mpvConfigLocation });
+  }
+  function browseMpvConfigFile() {
+    postEnhancedMessage("browseMpvConfigFile");
   }
   function syncDiscordRpcToggle() {
     const toggle = document.getElementById("discordrpcToggle");
@@ -4940,6 +4992,10 @@ Please place server.js in the folder or start Stremio Service. Would you like to
     if (typeof data.discordRpc === "boolean") {
       discordRpcEnabled = data.discordRpc;
       syncDiscordRpcToggle();
+    }
+    if (typeof data.mpvConfigLocation === "string") {
+      mpvConfigLocation = data.mpvConfigLocation;
+      syncMpvConfigLocationInput();
     }
   }
   function setDiscordRpc(enabled) {
@@ -5545,6 +5601,49 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       statsHeading.appendChild(statsDesc);
       statsOption.appendChild(statsHeading);
       playerCategory.appendChild(statsOption);
+      const mpvConfigOption = document.createElement("div");
+      mpvConfigOption.id = "mpvConfigLocationRow";
+      mpvConfigOption.className = "enhanced-option";
+      const mpvConfigHeading = document.createElement("div");
+      mpvConfigHeading.className = "enhanced-option-heading";
+      const mpvConfigLabel = document.createElement("div");
+      mpvConfigLabel.className = "enhanced-option-label";
+      mpvConfigLabel.textContent = "Custom MPV config";
+      const mpvConfigDesc = document.createElement("div");
+      mpvConfigDesc.className = "enhanced-option-description";
+      mpvConfigDesc.textContent = "Path to custom mpv.conf file (takes effect after restarting the application).";
+      mpvConfigHeading.appendChild(mpvConfigLabel);
+      mpvConfigHeading.appendChild(mpvConfigDesc);
+      const mpvConfigInputGroup = document.createElement("div");
+      mpvConfigInputGroup.className = "enhanced-option-input-group";
+      const mpvConfigInput = document.createElement("input");
+      mpvConfigInput.id = "mpvConfigLocationInput";
+      mpvConfigInput.type = "text";
+      mpvConfigInput.className = "enhanced-text-input";
+      mpvConfigInput.placeholder = "~/.config/mpv/mpv.conf";
+      mpvConfigInput.spellcheck = false;
+      mpvConfigInput.autocomplete = "off";
+      mpvConfigInput.value = getMpvConfigLocation();
+      const commitMpvConfigPath = () => {
+        setMpvConfigLocation(mpvConfigInput.value);
+      };
+      mpvConfigInput.addEventListener("change", commitMpvConfigPath);
+      mpvConfigInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commitMpvConfigPath();
+          mpvConfigInput.blur();
+        }
+      });
+      const mpvConfigBrowseBtn = createOptionButton("mpvConfigLocationBrowseBtn", "Browse");
+      mpvConfigBrowseBtn.onclick = () => {
+        browseMpvConfigFile();
+      };
+      mpvConfigInputGroup.appendChild(mpvConfigInput);
+      mpvConfigInputGroup.appendChild(mpvConfigBrowseBtn);
+      mpvConfigOption.appendChild(mpvConfigHeading);
+      mpvConfigOption.appendChild(mpvConfigInputGroup);
+      playerCategory.appendChild(mpvConfigOption);
       playerCategory.appendChild(createPlayerSubsection("Upscaling & GLSL Shaders"));
       const openShadersBtn = createOptionButton("openshadersfolderBtn", "Open Shaders Folder");
       openShadersBtn.onclick = () => {
@@ -5738,6 +5837,7 @@ Please place server.js in the folder or start Stremio Service. Would you like to
       syncThumbnailPreviewSizeSelect();
       syncChapterMarkersToggle();
       syncShaderSettingsUI();
+      syncMpvConfigLocationInput();
       syncDiscordRpcToggle();
       updateRoute();
     }).catch((err) => {

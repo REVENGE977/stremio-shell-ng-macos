@@ -457,3 +457,76 @@ fn secondary_subtitle_properties_round_trip() {
         assert_eq!(serde_json::to_value(parsed).unwrap(), json);
     }
 }
+
+#[test]
+fn ended_with_error_message_uses_detail_or_fallback() {
+    let with_detail = PlayerEnded::from_end_reason_with_error(
+        mpv_end_file_reason::Error,
+        Some("loading failed".to_string()),
+    );
+    assert_eq!(
+        serde_json::to_value(&with_detail).unwrap(),
+        serde_json::json!({
+            "reason": "error",
+            "error": {
+                "message": "loading failed",
+                "critical": false
+            }
+        })
+    );
+
+    let blank_fallback = PlayerEnded::from_end_reason_with_error(
+        mpv_end_file_reason::Error,
+        Some("   ".to_string()),
+    );
+    assert_eq!(
+        serde_json::to_value(&blank_fallback).unwrap(),
+        serde_json::json!({
+            "reason": "error",
+            "error": {
+                "message": "Unknown error",
+                "critical": false
+            }
+        })
+    );
+
+    let eof_no_error = PlayerEnded::from_end_reason_with_error(
+        mpv_end_file_reason::Eof,
+        Some("ignored".to_string()),
+    );
+    assert_eq!(
+        serde_json::to_value(&eof_no_error).unwrap(),
+        serde_json::json!({ "reason": "eof" })
+    );
+}
+
+#[test]
+fn command_loadfile_accepts_empty_options_and_exposes_url() {
+    for value in [
+        serde_json::json!(["loadfile", "http://127.0.0.1:11470/hash/0", "replace", ""]),
+        serde_json::json!([
+            "loadfile",
+            "http://127.0.0.1:11470/hash/0",
+            "replace",
+            "-1",
+            ""
+        ]),
+    ] {
+        let cmd = serde_json::from_value::<CmdVal>(value).unwrap();
+        assert_eq!(
+            cmd,
+            CmdVal::Loadfile("http://127.0.0.1:11470/hash/0".to_string())
+        );
+        assert_eq!(cmd.loadfile_url(), Some("http://127.0.0.1:11470/hash/0"));
+    }
+
+    assert_eq!(
+        CmdVal::LoadfileAt(
+            "https://cdn.example.com/v.mp4".to_string(),
+            "start=+5".to_string()
+        )
+        .loadfile_url(),
+        Some("https://cdn.example.com/v.mp4")
+    );
+    assert_eq!(CmdVal::Stop.loadfile_url(), None);
+}

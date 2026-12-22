@@ -1,6 +1,6 @@
 use std::{
-    ffi::CString,
-    os::raw::c_char,
+    ffi::{c_void, CStr, CString},
+    os::raw::{c_char, c_int},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -11,8 +11,42 @@ use std::{
 };
 
 use flume::{Receiver, Sender};
-use libmpv2::{events::Event, Format, Mpv, SetData};
+use libmpv2::{events::PropertyData, mpv_end_file_reason, Format, Mpv, SetData};
 use serde::{Deserialize, Serialize};
+use url::Url;
+
+const REMOTE_STREAM_LAVF_OPTS: &str = "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=%23%408,429,500,502,503,504,reconnect_delay_max=10";
+const LOCAL_STREAM_LAVF_OPTS: &str =
+    "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5";
+
+pub(crate) fn stream_lavf_options_for_url(url: &str) -> &'static str {
+    let trimmed = url.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return "";
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return "";
+    }
+
+    let path_lower = parsed.path().to_ascii_lowercase();
+    let query_lower = parsed.query().unwrap_or("").to_ascii_lowercase();
+    let is_playlist_or_hls = path_lower.ends_with(".m3u8")
+        || path_lower.ends_with(".m3u")
+        || path_lower.ends_with(".pls")
+        || path_lower.contains("/hls/")
+        || path_lower.contains("/hlsv2/")
+        || query_lower.contains(".m3u8");
+    if is_playlist_or_hls {
+        return "";
+    }
+
+    let host = parsed.host_str().unwrap_or("");
+    if matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+        LOCAL_STREAM_LAVF_OPTS
+    } else {
+        REMOTE_STREAM_LAVF_OPTS
+    }
+}
 
 use crate::stremio_app::{
     ipc,
@@ -58,11 +92,15 @@ impl Player {
 
         let mpv = Arc::new(create_mpv(window_handle));
         self.mpv = Some(Arc::clone(&mpv));
-        let mpv_event_client = mpv
-            .create_client(None)
-            .expect("cannot create MPV event client");
+        if let Err(error) = mpv.disable_all_events() {
+            eprintln!("mpv: failed to disable primary handle events: {error:?}");
+        }
+        let mpv_event_client = Arc::new(
+            mpv.create_client(None)
+                .expect("cannot create MPV event client"),
+        );
         let _event_thread = create_event_thread(
-            mpv_event_client,
+            Arc::clone(&mpv_event_client),
             observe_property_receiver,
             rpc_response_sender.clone(),
             Arc::clone(&video_ready_state),
@@ -75,6 +113,7 @@ impl Player {
         );
         let _message_thread = create_message_thread(
             mpv,
+            mpv_event_client,
             window_handle as isize,
             gpu_video_processing,
             observe_property_sender,
@@ -114,10 +153,7 @@ fn create_mpv(window_handle: i64) -> Mpv {
         }
 
         set_opt!("title", crate::stremio_app::constants::APP_NAME);
-        set_opt!(
-            "audio-client-name",
-            crate::stremio_app::constants::APP_NAME
-        );
+        set_opt!("audio-client-name", crate::stremio_app::constants::APP_NAME);
         set_opt!("terminal", "yes");
         #[cfg(debug_assertions)]
         set_opt!("msg-level", "all=warn,cplayer=info");
@@ -136,23 +172,25 @@ fn create_mpv(window_handle: i64) -> Mpv {
         set_opt!("video-sync", "audio");
         set_opt!("hr-seek-framedrop", "yes");
 
-        // Network & demuxer streaming resilience (HTTP/HTTPS, HLS, and local EngineFS).
-        // `%23%` escapes the 23-byte HTTP status list as one mpv option value.
-        set_opt!(
-            "stream-lavf-o",
-            "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_on_http_error=%23%408,429,500,502,503,504,reconnect_delay_max=15"
-        );
+        // Network & demuxer streaming resilience (overridden per URL before `loadfile`
+        // so HLS playlists never receive `reconnect_streamed=1` and EngineFS isn't killed early).
+        set_opt!("stream-lavf-o", REMOTE_STREAM_LAVF_OPTS);
         set_opt!("cache", "yes");
-        set_opt!("cache-pause-initial", "yes");
-        set_opt!("cache-pause-wait", "0.5");
-        set_opt!("demuxer-hysteresis-secs", "10");
-        set_opt!("demuxer-max-bytes", if is_software_gl { "157286400" } else { "209715200" });
+        set_opt!("cache-pause", "yes");
+        set_opt!("cache-pause-initial", "no");
+        set_opt!("cache-pause-wait", "1");
+        set_opt!(
+            "demuxer-max-bytes",
+            if is_software_gl {
+                "157286400"
+            } else {
+                "209715200"
+            }
+        );
         set_opt!("demuxer-max-back-bytes", "52428800");
         set_opt!("demuxer-readahead-secs", "20");
-        set_opt!("network-timeout", "15");
-        set_opt!("force-seekable", "yes");
+        set_opt!("network-timeout", "60");
         set_opt!("hls-bitrate", "max");
-        set_opt!("keep-open", "yes");
 
         let mut options: Vec<(&str, &str)> = Vec::new();
         if is_software_gl {
@@ -201,6 +239,23 @@ fn create_mpv(window_handle: i64) -> Mpv {
         for (name, value) in options {
             if let Err(error) = initializer.set_property(name, value) {
                 eprintln!("mpv: cannot set {name}={value}: {error:?}");
+            }
+        }
+        if let Some(config_path) = crate::stremio_app::enhanced::load_mpv_config_location() {
+            if config_path.is_file() {
+                let path_str = config_path.to_string_lossy().into_owned();
+                if let Err(error) = initializer.set_property("include", path_str.as_str()) {
+                    eprintln!("mpv: failed to load custom config '{path_str}': {error:?}");
+                } else {
+                    println!("mpv: loaded custom config '{path_str}'");
+                }
+                // Keep embedded CoreAnimation OpenGL render output intact even if mpv.conf sets vo.
+                set_opt!("vo", "libmpv");
+            } else {
+                eprintln!(
+                    "mpv: custom config file not found: '{}'",
+                    config_path.display()
+                );
             }
         }
         Ok(())
@@ -258,8 +313,86 @@ fn apply_display_output_mode(mpv: &Mpv, _state: DisplayOutputState, gpu_video_pr
     }
 }
 
+unsafe fn mpv_error_message(code: c_int) -> String {
+    let ptr = libmpv2_sys::mpv_error_string(code);
+    if ptr.is_null() {
+        return format!("MPV error ({code})");
+    }
+    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+}
+
+unsafe fn extract_playlist_entry_id(data: *mut c_void) -> Option<i64> {
+    if data.is_null() {
+        return None;
+    }
+    let cmd = &*(data as *const libmpv2_sys::mpv_event_command);
+    if cmd.result.format != libmpv2_sys::mpv_format_MPV_FORMAT_NODE_MAP
+        || cmd.result.u.list.is_null()
+    {
+        return None;
+    }
+    let list = &*cmd.result.u.list;
+    if list.num <= 0 || list.keys.is_null() || list.values.is_null() {
+        return None;
+    }
+    for i in 0..(list.num as usize) {
+        let key_ptr = *list.keys.add(i);
+        if key_ptr.is_null() {
+            continue;
+        }
+        if CStr::from_ptr(key_ptr).to_bytes() == b"playlist_entry_id" {
+            let value = &*list.values.add(i);
+            if value.format == libmpv2_sys::mpv_format_MPV_FORMAT_INT64 {
+                return Some(value.u.int64);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn raw_property_data<'a>(
+    format: libmpv2_sys::mpv_format,
+    data: *mut c_void,
+) -> Option<PropertyData<'a>> {
+    if data.is_null() {
+        return None;
+    }
+    match format {
+        libmpv2_sys::mpv_format_MPV_FORMAT_FLAG => {
+            Some(PropertyData::Flag(*(data as *const c_int) != 0))
+        }
+        libmpv2_sys::mpv_format_MPV_FORMAT_INT64 => {
+            Some(PropertyData::Int64(*(data as *const i64)))
+        }
+        libmpv2_sys::mpv_format_MPV_FORMAT_DOUBLE => {
+            Some(PropertyData::Double(*(data as *const f64)))
+        }
+        libmpv2_sys::mpv_format_MPV_FORMAT_STRING => {
+            let char_ptr = *(data as *const *const c_char);
+            if char_ptr.is_null() {
+                return None;
+            }
+            CStr::from_ptr(char_ptr)
+                .to_str()
+                .ok()
+                .map(PropertyData::Str)
+        }
+        libmpv2_sys::mpv_format_MPV_FORMAT_OSD_STRING => {
+            let char_ptr = *(data as *const *const c_char);
+            if char_ptr.is_null() {
+                return None;
+            }
+            CStr::from_ptr(char_ptr)
+                .to_str()
+                .ok()
+                .map(PropertyData::OsdStr)
+        }
+        _ => None,
+    }
+}
+
 fn create_event_thread(
-    mpv_event_client: Mpv,
+    mpv_event_client: Arc<Mpv>,
     observe_property_receiver: Receiver<ObserveProperty>,
     rpc_response_sender: Sender<String>,
     video_ready_state: SharedVideoReadyState,
@@ -269,6 +402,8 @@ fn create_event_thread(
             eprintln!("mpv: failed to disable deprecated events: {error:?}");
         }
 
+        let mut last_paused = false;
+
         loop {
             for ObserveProperty { name, format } in observe_property_receiver.drain() {
                 if let Err(error) = mpv_event_client.observe_property(&name, format, 0) {
@@ -276,55 +411,147 @@ fn create_event_thread(
                 }
             }
 
-            let event = match mpv_event_client.wait_event(0.1) {
-                Some(Ok(event)) => event,
-                Some(Err(error)) => {
-                    eprintln!("Event errored: {error:?}");
+            let raw_event =
+                unsafe { *libmpv2_sys::mpv_wait_event(mpv_event_client.ctx.as_ptr(), 0.1) };
+
+            let player_response = match raw_event.event_id {
+                libmpv2_sys::mpv_event_id_MPV_EVENT_NONE => continue,
+                libmpv2_sys::mpv_event_id_MPV_EVENT_SHUTDOWN => {
+                    macos_gl::set_playback_sleep_inhibited(false);
+                    macos_gl::set_layer_visible(false);
+                    break;
+                }
+                libmpv2_sys::mpv_event_id_MPV_EVENT_COMMAND_REPLY => {
+                    if raw_event.reply_userdata == 0 {
+                        continue;
+                    }
+                    let succeeded = raw_event.error >= 0;
+                    let entry_id = if succeeded {
+                        unsafe { extract_playlist_entry_id(raw_event.data) }
+                    } else {
+                        None
+                    };
+                    let report_error = video_ready_state
+                        .lock()
+                        .expect("cannot lock video readiness state")
+                        .command_replied(raw_event.reply_userdata, entry_id, succeeded);
+                    if !report_error {
+                        continue;
+                    }
+                    let err_msg = unsafe { mpv_error_message(raw_event.error) };
+                    eprintln!("[MPV] loadfile command failed: {err_msg}");
+                    macos_gl::set_playback_sleep_inhibited(false);
+                    macos_gl::set_layer_visible(false);
+                    PlayerResponse(
+                        "mpv-event-ended",
+                        PlayerEvent::End(PlayerEnded::from_end_reason_with_error(
+                            mpv_end_file_reason::Error,
+                            Some(err_msg),
+                        )),
+                    )
+                }
+                libmpv2_sys::mpv_event_id_MPV_EVENT_START_FILE => {
+                    let entry_id = if !raw_event.data.is_null() {
+                        let start_file = unsafe {
+                            &*(raw_event.data as *const libmpv2_sys::mpv_event_start_file)
+                        };
+                        Some(start_file.playlist_entry_id)
+                    } else {
+                        None
+                    };
+                    macos_gl::set_layer_visible(true);
+                    video_ready_state
+                        .lock()
+                        .expect("cannot lock video readiness state")
+                        .start_file(entry_id);
                     continue;
                 }
-                None => continue,
-            };
-
-            if matches!(&event, Event::StartFile) {
-                macos_gl::set_layer_visible(true);
-                video_ready_state
-                    .lock()
-                    .expect("cannot lock video readiness state")
-                    .start_file();
-                continue;
-            }
-
-            if matches!(&event, Event::FileLoaded) {
-                video_ready_state
-                    .lock()
-                    .expect("cannot lock video readiness state")
-                    .file_loaded();
-                continue;
-            }
-
-            if matches!(&event, Event::PlaybackRestart) {
-                let paused = mpv_event_client
-                    .get_property::<bool>("pause")
-                    .unwrap_or(false);
-                macos_gl::set_layer_visible(true);
-                macos_gl::set_playback_sleep_inhibited(!paused);
-                if let Ok(hwdec_active) = mpv_event_client.get_property::<String>("hwdec-current") {
-                    println!("[MPV] Playback started (hwdec-current: {hwdec_active})");
+                libmpv2_sys::mpv_event_id_MPV_EVENT_FILE_LOADED => {
+                    video_ready_state
+                        .lock()
+                        .expect("cannot lock video readiness state")
+                        .file_loaded();
+                    continue;
                 }
-                let load_id = video_ready_state
-                    .lock()
-                    .expect("cannot lock video readiness state")
-                    .playback_restarted();
-                if let Some(load_id) = load_id {
-                    send_video_ready(&rpc_response_sender, load_id, true);
+                libmpv2_sys::mpv_event_id_MPV_EVENT_PLAYBACK_RESTART => {
+                    macos_gl::set_layer_visible(true);
+                    macos_gl::set_playback_sleep_inhibited(!last_paused);
+                    let load_id = video_ready_state
+                        .lock()
+                        .expect("cannot lock video readiness state")
+                        .playback_restarted();
+                    if let Some(load_id) = load_id {
+                        send_video_ready(&rpc_response_sender, load_id, true);
+                    }
+                    continue;
                 }
-                continue;
-            }
-
-            let player_response = match event {
-                Event::PropertyChange { name, change, .. } => {
+                libmpv2_sys::mpv_event_id_MPV_EVENT_END_FILE => {
+                    if raw_event.data.is_null() {
+                        continue;
+                    }
+                    let end_file =
+                        unsafe { &*(raw_event.data as *const libmpv2_sys::mpv_event_end_file) };
+                    let reason = end_file.reason;
+                    let is_redirect = reason == mpv_end_file_reason::Redirect;
+                    let is_error = reason == mpv_end_file_reason::Error;
+                    let is_current = video_ready_state
+                        .lock()
+                        .expect("cannot lock video readiness state")
+                        .end_file(
+                            is_redirect,
+                            Some(end_file.playlist_entry_id),
+                            end_file.playlist_insert_id,
+                            end_file.playlist_insert_num_entries,
+                        );
+                    if !is_redirect && is_current {
+                        macos_gl::set_playback_sleep_inhibited(false);
+                        macos_gl::set_layer_visible(false);
+                    }
+                    if is_error {
+                        let err_msg = unsafe { mpv_error_message(end_file.error) };
+                        eprintln!(
+                            "[MPV] EndFile error (entry={}, current={is_current}): {err_msg}",
+                            end_file.playlist_entry_id
+                        );
+                        if !is_current {
+                            continue;
+                        }
+                        PlayerResponse(
+                            "mpv-event-ended",
+                            PlayerEvent::End(PlayerEnded::from_end_reason_with_error(
+                                reason,
+                                Some(err_msg),
+                            )),
+                        )
+                    } else {
+                        PlayerResponse(
+                            "mpv-event-ended",
+                            PlayerEvent::End(PlayerEnded::from_end_reason(reason)),
+                        )
+                    }
+                }
+                libmpv2_sys::mpv_event_id_MPV_EVENT_PROPERTY_CHANGE => {
+                    if raw_event.data.is_null() {
+                        continue;
+                    }
+                    let prop =
+                        unsafe { &*(raw_event.data as *const libmpv2_sys::mpv_event_property) };
+                    if prop.format == libmpv2_sys::mpv_format_MPV_FORMAT_NONE
+                        || prop.name.is_null()
+                        || prop.data.is_null()
+                    {
+                        continue;
+                    }
+                    let Ok(name) = (unsafe { CStr::from_ptr(prop.name) }).to_str() else {
+                        continue;
+                    };
+                    let Some(change) = (unsafe { raw_property_data(prop.format, prop.data) })
+                    else {
+                        continue;
+                    };
                     if name == "pause" {
-                        if let libmpv2::events::PropertyData::Flag(paused) = change {
+                        if let PropertyData::Flag(paused) = change {
+                            last_paused = paused;
                             macos_gl::set_playback_sleep_inhibited(!paused);
                         }
                     }
@@ -336,18 +563,9 @@ fn create_event_thread(
                         )),
                     )
                 }
-                Event::EndFile(reason) => {
-                    macos_gl::set_playback_sleep_inhibited(false);
-                    macos_gl::set_layer_visible(false);
-                    PlayerResponse(
-                        "mpv-event-ended",
-                        PlayerEvent::End(PlayerEnded::from_end_reason(reason)),
-                    )
-                }
-                Event::Shutdown => {
-                    macos_gl::set_playback_sleep_inhibited(false);
-                    macos_gl::set_layer_visible(false);
-                    break;
+                libmpv2_sys::mpv_event_id_MPV_EVENT_QUEUE_OVERFLOW => {
+                    eprintln!("[MPV] Event queue overflowed");
+                    continue;
                 }
                 _ => continue,
             };
@@ -362,7 +580,12 @@ fn create_event_thread(
     })
 }
 
-fn run_mpv_command_async(mpv: &Mpv, name: &str, args: &[&str]) -> Result<(), i32> {
+fn run_mpv_command_async(
+    mpv: &Mpv,
+    reply_userdata: u64,
+    name: &str,
+    args: &[&str],
+) -> Result<(), i32> {
     let mut c_strings = Vec::with_capacity(args.len() + 1);
     let Ok(cmd_cstr) = CString::new(name) else {
         return Err(-1);
@@ -377,7 +600,9 @@ fn run_mpv_command_async(mpv: &Mpv, name: &str, args: &[&str]) -> Result<(), i32
     let mut ptrs: Vec<*const c_char> = c_strings.iter().map(|s| s.as_ptr()).collect();
     ptrs.push(std::ptr::null());
 
-    let rc = unsafe { libmpv2_sys::mpv_command_async(mpv.ctx.as_ptr(), 0, ptrs.as_mut_ptr()) };
+    let rc = unsafe {
+        libmpv2_sys::mpv_command_async(mpv.ctx.as_ptr(), reply_userdata, ptrs.as_mut_ptr())
+    };
     if rc < 0 {
         Err(rc)
     } else {
@@ -391,8 +616,10 @@ fn set_mpv_property(name: &str, value: impl SetData, mpv: &Mpv) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_message_thread(
     mpv: Arc<Mpv>,
+    mpv_event_client: Arc<Mpv>,
     window_handle: isize,
     gpu_video_processing: Arc<AtomicBool>,
     observe_property_sender: Sender<ObserveProperty>,
@@ -436,22 +663,59 @@ fn create_message_thread(
                     let _ = acknowledged.recv_timeout(Duration::from_millis(250));
                 }
             }
+            if let Some(url) = cmd.loadfile_url() {
+                set_mpv_property("stream-lavf-o", stream_lavf_options_for_url(url), &mpv);
+            }
             let parts: Vec<String> = cmd.into();
             if let Some((name, args)) = parts.split_first() {
-                if let Some(loads_file) = media_transition {
-                    let load_id = video_ready_state
+                let load_id = media_transition.map(|loads_file| {
+                    let id = video_ready_state
                         .lock()
                         .expect("cannot lock video readiness state")
                         .begin_transition(loads_file);
-                    send_video_ready(&rpc_response_sender, load_id, false);
-                }
+                    send_video_ready(&rpc_response_sender, id, false);
+                    id
+                });
+                let reply_userdata = match (media_transition, load_id) {
+                    (Some(true), Some(id)) => id,
+                    _ => 0,
+                };
                 let args = args.iter().map(String::as_str).collect::<Vec<_>>();
-                if let Err(rc) = run_mpv_command_async(&mpv, name, &args) {
+                if let Err(rc) =
+                    run_mpv_command_async(&mpv_event_client, reply_userdata, name, &args)
+                {
                     eprintln!(
                         "failed to execute async MPV command '{name}' (rc={rc}), falling back to sync"
                     );
-                    if let Err(error) = mpv.command(name, &args) {
-                        eprintln!("failed to execute MPV command: '{error:#}'");
+                    match mpv.command(name, &args) {
+                        Ok(()) => {
+                            if reply_userdata != 0 {
+                                video_ready_state
+                                    .lock()
+                                    .expect("cannot lock video readiness state")
+                                    .command_replied(reply_userdata, None, true);
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("failed to execute MPV command: '{error:#}'");
+                            if reply_userdata != 0 {
+                                let report_error = video_ready_state
+                                    .lock()
+                                    .expect("cannot lock video readiness state")
+                                    .command_replied(reply_userdata, None, false);
+                                if report_error {
+                                    let resp = PlayerResponse(
+                                        "mpv-event-ended",
+                                        PlayerEvent::End(PlayerEnded::from_end_reason_with_error(
+                                            mpv_end_file_reason::Error,
+                                            Some(error.to_string()),
+                                        )),
+                                    );
+                                    let _ = rpc_response_sender
+                                        .send(RPCResponse::response_message(resp.to_value()));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -739,4 +1003,35 @@ fn parse_shader_list(raw: &str) -> Vec<String> {
                 .or(Some(p))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_lavf_options_disable_reconnect_streamed_for_hls_and_local_streams() {
+        assert_eq!(
+            stream_lavf_options_for_url("https://example.com/live/master.m3u8"),
+            ""
+        );
+        assert_eq!(
+            stream_lavf_options_for_url("http://127.0.0.1:11470/hlsv2/abc/master.m3u8"),
+            ""
+        );
+        assert_eq!(
+            stream_lavf_options_for_url("http://127.0.0.1:11470/proxy/hls/stream?token=1"),
+            ""
+        );
+        assert_eq!(
+            stream_lavf_options_for_url("http://127.0.0.1:11470/infohash/0"),
+            LOCAL_STREAM_LAVF_OPTS
+        );
+        assert_eq!(
+            stream_lavf_options_for_url("https://cdn.example.com/movie.mkv"),
+            REMOTE_STREAM_LAVF_OPTS
+        );
+        assert_eq!(stream_lavf_options_for_url("file:///tmp/movie.mkv"), "");
+        assert_eq!(stream_lavf_options_for_url("/tmp/movie.mkv"), "");
+    }
 }
